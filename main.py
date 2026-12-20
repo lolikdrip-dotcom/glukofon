@@ -1,3 +1,7 @@
+"""ГЛЮКОФОН — лёгкий UI трёх железяк.
+Кнопки + тумблеры, общий OLED текущего параметра, кривой мастер-пульт.
+Без крутилок-вкл/выкл и тяжёлой графики.
+"""
 import json
 import math
 import os
@@ -15,28 +19,27 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
 from kivy.uix.widget import Widget
 
-from engine import (BLK, CHORDS, DRUM_KNOBS, Engine, FX_KNOBS, GLIT_KNOBS, GL_NAMES, KIND,
-                    LANE_NAMES, LANES, MASTER_KNOBS, NOTE_NAMES, NPAT, NSTEP, SAMP_KNOBS,
-                    SCALES, SEQ_KNOBS, SR, SYN_KNOBS, TRACKS)
+from engine import (BLK, Engine, KIND, NSTEP, NPAT, NOTE_NAMES, SCALES, SR, TRACKS, pct, _ms, _hz)
 
-# ---------------------------------------------------------------- цвета
-BG = (.06, .065, .08, 1)
-PANEL = (.125, .135, .165, 1)
-PANEL2 = (.18, .19, .23, 1)
-TXT = (.86, .88, .92, 1)
-MUTED = (.52, .55, .62, 1)
-ACC = (.45, .72, .95, 1)
-AMBER = (.95, .7, .3, 1)
-DIM = (.24, .25, .3, 1)
-TCOL = [(.36, .62, .86, 1), (.5, .76, .5, 1), (.9, .68, .36, 1), (.74, .52, .82, 1),
-        (.88, .46, .42, 1), (.38, .76, .72, 1), (.82, .8, .46, 1)]
+# ---------------------------------------------------------------- цвета (минимально)
+BG = (.05, .055, .07, 1)
+PANEL = (.12, .13, .16, 1)
+PANEL2 = (.17, .18, .22, 1)
+TXT = (.88, .9, .93, 1)
+MUTED = (.5, .53, .6, 1)
+ACC = (.4, .75, .95, 1)
+AMBER = (.95, .72, .28, 1)
+DIM = (.22, .23, .28, 1)
+OLED = (.08, .12, .1, 1)
+TCOL = [(.4, .65, .9, 1), (.5, .8, .5, 1), (.9, .7, .35, 1),
+        (.75, .55, .85, 1), (.4, .8, .75, 1), (.85, .8, .4, 1)]
 
 
 def lighten(c, k):
     return (c[0] + (1 - c[0]) * k, c[1] + (1 - c[1]) * k, c[2] + (1 - c[2]) * k, 1)
 
 
-# ---------------------------------------------------------------- звук (Android)
+# ---------------------------------------------------------------- звук
 def audio_loop(eng):
     write = None
     try:
@@ -46,8 +49,8 @@ def audio_loop(eng):
         except Exception:
             pass
         AT = autoclass("android.media.AudioTrack")
-        mn = AT.getMinBufferSize(SR, 12, 2)  # stereo, pcm16
-        tr = AT(3, SR, 12, 2, max(mn, BLK * 4 * 4), 1)  # music, stream
+        mn = AT.getMinBufferSize(SR, 12, 2)
+        tr = AT(3, SR, 12, 2, max(mn, BLK * 4 * 4), 1)
         tr.play()
         write = lambda b: tr.write(b, 0, len(b))
     except Exception as e:
@@ -67,7 +70,7 @@ def audio_loop(eng):
 def record_mic(sec):
     from jnius import autoclass
     AR = autoclass("android.media.AudioRecord")
-    mn = AR.getMinBufferSize(SR, 16, 2)  # mono in, pcm16
+    mn = AR.getMinBufferSize(SR, 16, 2)
     rec = AR(1, SR, 16, 2, max(mn, 8192))
     if rec.getState() != 1:
         raise RuntimeError("нет доступа к микрофону")
@@ -97,118 +100,98 @@ class Btn(Button):
         s.col = col
 
     def on_state(s, w, st):
-        s.background_color = lighten(s.col, .25) if st == "down" else s.col
+        s.background_color = lighten(s.col, .22) if st == "down" else s.col
 
     def setcol(s, c):
         s.col = c
         s.background_color = c
 
 
-class Knob(Widget):
-    def __init__(s, d, key, label, fmt, dflt, col, cb=None, **kw):
-        super().__init__(**kw)
-        s.d, s.key, s.name, s.fmt, s.dflt, s.col, s.cb = d, key, label, fmt, dflt, col, cb
-        s.lab = Label(font_size="11sp", color=TXT, halign="center", valign="bottom", markup=True)
-        s.add_widget(s.lab)
-        s.bind(pos=s.redraw, size=s.redraw)
-        s.redraw()
+class Toggle(Btn):
+    """Тумблер вкл/выкл без крутилки."""
+    def __init__(s, text, d, key, col=PANEL2, **kw):
+        super().__init__(text=text, col=col, **kw)
+        s.d, s.key = d, key
+        s.refresh()
+        s.bind(on_release=s.flip)
 
-    def set(s, v):
-        s.d[s.key] = max(0.0, min(1.0, v))
-        s.redraw()
-        if s.cb:
-            s.cb()
+    def flip(s, *a):
+        s.d[s.key] = 0.0 if s.d[s.key] > 0.5 else 1.0
+        s.refresh()
 
-    def redraw(s, *a):
-        v = s.d[s.key]
-        cx = s.center_x
-        cy = s.y + s.height * .6
-        r = min(s.width * .36, s.height * .28)
-        s.canvas.before.clear()
-        with s.canvas.before:
-            Color(*DIM)
-            Line(circle=(cx, cy, r, -135, 135), width=dp(2))
-            Color(*s.col)
-            if v > .003:
-                Line(circle=(cx, cy, r, -135, -135 + 270 * v), width=dp(2.5))
-            Color(*TXT)
-            a = math.radians(-135 + 270 * v)
-            Line(points=[cx + r * .35 * math.sin(a), cy + r * .35 * math.cos(a),
-                         cx + r * math.sin(a), cy + r * math.cos(a)], width=dp(1.6))
-        s.lab.size = (s.width, s.height * .42)
-        s.lab.text_size = s.lab.size
-        s.lab.pos = s.pos
-        s.lab.text = f"[color=8a8fa0]{s.name}[/color]\n{s.fmt(v)}"
+    def refresh(s):
+        on = s.d[s.key] > 0.5
+        s.setcol(ACC if on else PANEL2)
+        s.color = (0, 0, 0, 1) if on else TXT
+
+
+class StepBtn(Btn):
+    """Кнопка параметра: тап = выбрать для OLED, удержание/свайп = изменить."""
+    def __init__(s, d, key, label, fmt, dflt, col, oled_cb, **kw):
+        super().__init__(text=label, col=col, fs="12sp", **kw)
+        s.d, s.key, s.name, s.fmt, s.dflt = d, key, label, fmt, dflt
+        s.col0 = col
+        s.oled_cb = oled_cb
+        s._y0 = 0
+        s.bind(on_press=s._down)
+
+    def _down(s, *a):
+        s.oled_cb(s)
+        s._y0 = None
 
     def on_touch_down(s, touch):
         if s.collide_point(*touch.pos):
-            if touch.is_double_tap:
-                s.set(s.dflt)
-                return True
             touch.grab(s)
+            s._y0 = touch.y
+            s.oled_cb(s)
             return True
         return False
 
     def on_touch_move(s, touch):
-        if touch.grab_current is s:
-            s.set(s.d[s.key] + touch.dy / dp(150))
+        if touch.grab_current is s and s._y0 is not None:
+            dy = (touch.y - s._y0) / dp(120)
+            s.d[s.key] = max(0.0, min(1.0, s.d[s.key] + dy))
+            s._y0 = touch.y
+            s.oled_cb(s)
             return True
 
     def on_touch_up(s, touch):
         if touch.grab_current is s:
             touch.ungrab(s)
+            if touch.is_double_tap:
+                s.d[s.key] = s.dflt
+                s.oled_cb(s)
             return True
 
 
-def knob_grid(d, specs, cols, col, cb=None, **kw):
-    g = GridLayout(cols=cols, spacing=dp(2), **kw)
-    for key, label, dflt, fmt in specs:
-        g.add_widget(Knob(d, key, label, fmt, dflt, col, cb=cb))
-    return g
+class OLED(Label):
+    """Общий OLED-экран текущего параметра."""
+    def __init__(s, **kw):
+        super().__init__(text="—", color=(.55, .95, .65, 1), font_size="16sp",
+                         bold=True, halign="center", valign="middle", **kw)
+        s.bind(size=lambda *a: setattr(s, "text_size", s.size))
+        with s.canvas.before:
+            Color(*OLED)
+            s.bg = Rectangle(pos=s.pos, size=s.size)
+        s.bind(pos=s._upd, size=s._upd)
 
+    def _upd(s, *a):
+        s.bg.pos = s.pos
+        s.bg.size = s.size
 
-class WaveView(Widget):
-    def __init__(s, samp, col, **kw):
-        super().__init__(**kw)
-        s.samp, s.col = samp, col
-        s.bind(pos=s.redraw, size=s.redraw)
-
-    def redraw(s, *a):
-        buf = s.samp.buf
-        N = len(buf)
-        W = max(8, int(s.width / dp(2)))
-        k = max(1, N // W)
-        pk = np.abs(buf[:k * W]).reshape(W, k).max(1)
-        cy = s.center_y
-        up, dn = [], []
-        for i in range(W):
-            x = s.x + s.width * i / (W - 1)
-            h = float(pk[i]) * s.height * .45
-            up += [x, cy + h]
-            dn = [x, cy - h] + dn
-        s0, sl = s.samp.region()
-        x0 = s.x + s.width * s0 / N
-        x1 = s.width * sl / N
-        s.canvas.clear()
-        with s.canvas:
-            Color(*PANEL)
-            Rectangle(pos=s.pos, size=s.size)
-            Color(s.col[0], s.col[1], s.col[2], .22)
-            Rectangle(pos=(x0, s.y), size=(x1, s.height))
-            Color(*s.col)
-            Line(points=up + dn, width=dp(1), close=True)
+    def show(s, name, val_str):
+        s.text = f"{name}\n{val_str}"
 
 
 class StepGrid(Widget):
-    RANGE = {"syn": (-14, 28), "samp": (-14, 28), "drum": (1, 4), "glit": (1, 8)}
-
+    """Компактная 4x4 сетка шагов."""
     def __init__(s, on_info, on_audition, **kw):
         super().__init__(**kw)
         s.on_info, s.on_audition = on_info, on_audition
-        s.mode = 0
+        s.mode = 0  # 0=gate 1=note 2=accent
         s.g, s.n = [0] * NSTEP, [0] * NSTEP
-        s.kind, s.L, s.col, s.head = "syn", NSTEP, ACC, -1
-        s.lo, s.hi = s.RANGE["syn"]
+        s.kind, s.L, s.col, s.head = "fm", NSTEP, ACC, -1
+        s.lo, s.hi = -12, 24
         s.cells = []
         with s.canvas:
             for i in range(NSTEP):
@@ -221,13 +204,13 @@ class StepGrid(Widget):
 
     def bind_data(s, g, n, kind, L, col):
         s.g, s.n, s.kind, s.L, s.col = g, n, kind, L, col
-        s.lo, s.hi = s.RANGE[kind]
+        s.lo, s.hi = (-12, 24) if kind in ("fm", "saw") else (0, 7)
         s.layout()
 
     def layout(s, *a):
-        cw, ch = s.width / 8, s.height / 8
+        cw, ch = s.width / 4, s.height / 4
         for i, (c1, r1, c2, r2) in enumerate(s.cells):
-            r, c = divmod(i, 8)
+            r, c = divmod(i, 4)
             r1.pos = (s.x + c * cw + 1.5, s.top - (r + 1) * ch + 1.5)
             r1.size = (cw - 3, ch - 3)
             s.paint(i)
@@ -236,21 +219,21 @@ class StepGrid(Widget):
         c1, r1, c2, r2 = s.cells[i]
         st = s.g[i]
         if i >= s.L:
-            col = (.08, .085, .1, 1)
+            col = (.07, .075, .09, 1)
         elif st == 0:
-            col = (.17, .18, .215, 1) if (i // 4) % 2 == 0 else (.14, .15, .185, 1)
+            col = (.16, .17, .2, 1) if (i // 4) % 2 == 0 else (.13, .14, .17, 1)
         elif st == 1:
             col = s.col
         else:
-            col = lighten(s.col, .5)
+            col = lighten(s.col, .45)
         if i == s.head and i < s.L:
-            col = lighten(col, .6)
+            col = lighten(col, .55)
         c1.rgba = col
         if st and i < s.L:
-            fr = (s.n[i] - s.lo) / float(s.hi - s.lo)
+            fr = (s.n[i] - s.lo) / float(max(1, s.hi - s.lo))
             fr = max(0.0, min(1.0, fr))
             h = r1.size[1]
-            c2.rgba = (0, 0, 0, .5)
+            c2.rgba = (0, 0, 0, .45)
             r2.size = (r1.size[0], dp(3))
             r2.pos = (r1.pos[0], r1.pos[1] + fr * (h - dp(3)))
         else:
@@ -267,9 +250,9 @@ class StepGrid(Widget):
     def idx_at(s, x, y):
         if not s.collide_point(x, y):
             return -1
-        c = min(7, max(0, int((x - s.x) / (s.width / 8))))
-        r = min(7, max(0, int((s.top - y) / (s.height / 8))))
-        return r * 8 + c
+        c = min(3, max(0, int((x - s.x) / (s.width / 4))))
+        r = min(3, max(0, int((s.top - y) / (s.height / 4))))
+        return r * 4 + c
 
     def setg(s, i, v):
         if s.g[i] != v:
@@ -309,7 +292,7 @@ class StepGrid(Widget):
                 s.on_info(j)
         elif s.mode == 1:
             i = touch.ud["i"]
-            d = int((touch.y - touch.ud["y0"]) / dp(11))
+            d = int((touch.y - touch.ud["y0"]) / dp(10))
             v = max(s.lo, min(s.hi, touch.ud["n0"] + d))
             if v != s.n[i]:
                 s.n[i] = v
@@ -324,30 +307,28 @@ class StepGrid(Widget):
             return True
 
 
-# ---------------------------------------------------------------- страница секвенсора
+# ---------------------------------------------------------------- страницы
 class SeqPage(BoxLayout):
-    MODES = ["ГЕЙТ", "НОТА", "АКЦЕНТ"]
-
     def __init__(s, app):
-        super().__init__(orientation="vertical", spacing=dp(4))
+        super().__init__(orientation="vertical", spacing=dp(3))
         s.app = app
-        r1 = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(3))
+        # паттерны
+        r1 = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(2))
         s.pb = []
         for p in range(NPAT):
-            b = Btn(str(p + 1))
+            b = Btn(str(p + 1), fs="12sp")
             b.bind(on_release=lambda b, p=p: s.pick(p))
             r1.add_widget(b)
             s.pb.append(b)
-        s.chain_b = Btn("ЦЕПЬ -", size_hint_x=None, width=dp(66), fs="12sp")
+        s.chain_b = Btn("ЦЕПЬ-", size_hint_x=None, width=dp(58), fs="11sp")
         s.chain_b.bind(on_release=s.cycle_chain)
-        s.copy_b = Btn("КОП>", size_hint_x=None, width=dp(52), fs="12sp")
-        s.copy_b.bind(on_release=s.copy_next)
         r1.add_widget(s.chain_b)
-        r1.add_widget(s.copy_b)
         s.add_widget(r1)
 
-        r2 = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(3))
-        s.ton_b, s.sc_b, s.mode_b = Btn("", fs="12sp"), Btn("", fs="12sp"), Btn("", fs="12sp")
+        r2 = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(2))
+        s.ton_b = Btn("", fs="12sp")
+        s.sc_b = Btn("", fs="12sp")
+        s.mode_b = Btn("", fs="12sp")
         s.ton_b.bind(on_release=s.next_tonic)
         s.sc_b.bind(on_release=s.next_scale)
         s.mode_b.bind(on_release=s.next_mode)
@@ -355,93 +336,63 @@ class SeqPage(BoxLayout):
             r2.add_widget(b)
         s.add_widget(r2)
 
-        s.lane_row = BoxLayout(size_hint_y=None, height=0, spacing=dp(3), opacity=0)
-        s.lane_b = []
-        for ln in range(6):
-            b = Btn(LANE_NAMES[ln], fs="11sp")
-            b.bind(on_release=lambda b, ln=ln: app.set_lane(ln))
-            s.lane_row.add_widget(b)
-            s.lane_b.append(b)
-        s.add_widget(s.lane_row)
-
-        s.info = Label(text="", size_hint_y=None, height=dp(20), font_size="12sp", color=MUTED)
+        s.info = Label(text="", size_hint_y=None, height=dp(18), font_size="11sp", color=MUTED)
         s.add_widget(s.info)
         s.grid = StepGrid(s.show_info, s.audition)
         s.add_widget(s.grid)
-        s.kbox = BoxLayout(size_hint_y=None, height=dp(76))
-        s.add_widget(s.kbox)
 
-        r3 = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(3))
-        for txt, fn in (("РАНД", s.rand), ("ПУСТО", s.clear), ("ДУБЛЬ", s.double),
+        r3 = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(2))
+        for txt, fn in (("РАНД", s.rand), ("ПУСТО", s.clear),
                         ("<", lambda *a: s.shift(-1)), (">", lambda *a: s.shift(1))):
             b = Btn(txt, fs="12sp")
             b.bind(on_release=fn)
             r3.add_widget(b)
         s.add_widget(r3)
 
-    # --- привязка к треку
     def cur(s):
-        a = s.app
-        t = a.t
-        ln = a.lane if KIND[t] == "drum" else 0
-        return t, ln
+        return s.app.t
 
     def bind_track(s):
         a = s.app
         e = a.eng
-        t, ln = s.cur()
+        t = s.cur()
         kind = KIND[t]
-        L = int(round(e.sq[t]["len"] * 63)) + 1
-        g, n = e.lane_data(t, ln)
+        L = max(1, int(round(e.sq[t]["len"] * (NSTEP - 1))) + 1)
+        g, n = e.lane_data(t)
         s.grid.bind_data(g, n, kind, L, TCOL[t])
         s.grid.set_head(-1)
-        if kind == "drum":
-            s.lane_row.height, s.lane_row.opacity = dp(32), 1
-            for i, b in enumerate(s.lane_b):
-                b.setcol(TCOL[t] if i == ln else PANEL2)
-        else:
-            s.lane_row.height, s.lane_row.opacity = 0, 0
-        s.kbox.clear_widgets()
-        for key, label, dflt, fmt in SEQ_KNOBS:
-            if key == "oct" and kind in ("drum", "glit"):
-                continue
-            s.kbox.add_widget(Knob(e.sq[t], key, label, fmt, dflt if key != "oct" else .5,
-                                   TCOL[t], cb=s.on_seq_knob))
         s.refresh_buttons()
         s.refresh_pat()
 
     def reload(s):
-        t, ln = s.cur()
+        t = s.cur()
         e = s.app.eng
-        L = int(round(e.sq[t]["len"] * 63)) + 1
-        g, n = e.lane_data(t, ln)
+        L = max(1, int(round(e.sq[t]["len"] * (NSTEP - 1))) + 1)
+        g, n = e.lane_data(t)
         s.grid.bind_data(g, n, KIND[t], L, TCOL[t])
         s.refresh_pat()
 
-    def on_seq_knob(s):
-        t, ln = s.cur()
-        s.grid.L = int(round(s.app.eng.sq[t]["len"] * 63)) + 1
-        s.grid.layout()
-
     def refresh_buttons(s):
         e = s.app.eng
-        t, ln = s.cur()
+        t = s.cur()
         s.ton_b.text = f"ТОН {NOTE_NAMES[e.tonic]}"
         s.sc_b.text = SCALES[e.scale][0]
-        mn = {"syn": "НОТА", "samp": "НОТА", "drum": "РАТЧ", "glit": "ТИП"}[KIND[t]]
-        s.mode_b.text = "РЕЖИМ: " + [s.MODES[0], mn, s.MODES[2]][s.grid.mode]
-        s.chain_b.text = "ЦЕПЬ " + ["-", ">>", "?"][e.chain]
+        mn = {"fm": "НОТА", "samp": "СЛОТ", "saw": "НОТА"}[KIND[t]]
+        s.mode_b.text = ["ГЕЙТ", mn, "АКЦ"][s.grid.mode]
+        s.chain_b.text = "ЦЕПЬ" + ["-", ">>", "?"][e.chain]
 
     def refresh_pat(s):
         e = s.app.eng
         for p, b in enumerate(s.pb):
             if p == e.cp:
                 b.setcol(ACC)
+                b.color = (0, 0, 0, 1)
             elif p == e.pending:
                 b.setcol(AMBER)
+                b.color = (0, 0, 0, 1)
             else:
                 b.setcol(PANEL2 if e.nonempty(p) else PANEL)
-            b.color = (0, 0, 0, 1) if p == e.cp or p == e.pending else TXT
+                b.color = TXT
 
     def update_head(s):
         a = s.app
@@ -449,23 +400,14 @@ class SeqPage(BoxLayout):
         if h != s.grid.head:
             s.grid.set_head(h)
 
-    # --- действия
     def pick(s, p):
-        e = s.app.eng
-        e.set_pattern(p)
+        s.app.eng.set_pattern(p)
         s.reload()
 
     def cycle_chain(s, *a):
         e = s.app.eng
         e.chain = (e.chain + 1) % 3
         s.refresh_buttons()
-
-    def copy_next(s, *a):
-        e = s.app.eng
-        dst = (e.cp + 1) % NPAT
-        e.copy_pattern(e.cp, dst)
-        e.set_pattern(dst)
-        s.reload()
 
     def next_tonic(s, *a):
         e = s.app.eng
@@ -484,45 +426,35 @@ class SeqPage(BoxLayout):
         s.refresh_buttons()
 
     def rand(s, *a):
-        t, ln = s.cur()
-        s.app.eng.randomize(t, ln if KIND[t] == "drum" else None)
+        s.app.eng.randomize(s.cur())
         s.reload()
 
     def clear(s, *a):
-        t, ln = s.cur()
-        s.app.eng.clear_lane(t, ln)
-        s.reload()
-
-    def double(s, *a):
-        t, ln = s.cur()
-        s.app.eng.double_lane(t, ln)
+        s.app.eng.clear_lane(s.cur())
         s.reload()
 
     def shift(s, d):
-        t, ln = s.cur()
-        s.app.eng.shift_lane(t, ln, d)
+        s.app.eng.shift_lane(s.cur(), d)
         s.reload()
 
     def audition(s, i):
-        t, ln = s.cur()
+        t = s.cur()
         nv = s.grid.n[i] if i >= 0 else 0
-        s.app.eng.audition(t, ln, nv)
+        s.app.eng.audition(t, nv)
 
     def show_info(s, i):
-        t, ln = s.cur()
+        t = s.cur()
         e = s.app.eng
         g, n = s.grid.g, s.grid.n
         k = KIND[t]
-        if k in ("syn", "samp"):
-            txt = f"шаг {i + 1}: {e.note_midi_name(t, n[i])}  ({n[i]:+d})"
-        elif k == "drum":
-            txt = f"шаг {i + 1}: {LANE_NAMES[ln]} x{n[i]}"
+        if k in ("fm", "saw"):
+            txt = f"ш{i+1}: {e.note_midi_name(t, n[i])} ({n[i]:+d})"
         else:
-            txt = f"шаг {i + 1}: {GL_NAMES[n[i]]}"
+            txt = f"ш{i+1}: слот {n[i] % 8}"
         if g[i] == 2:
-            txt += "  акцент"
+            txt += " акц"
         elif g[i] == 0:
-            txt += "  (пусто)"
+            txt += " —"
         s.info.text = txt
 
 
@@ -531,26 +463,32 @@ class GlukofonApp(App):
     def build(s):
         Window.clearcolor = BG
         s.eng = Engine()
-        s.t, s.lane, s.page = 0, 0, 0
+        s.t, s.page = 0, 0
         s.recording = False
+        s.cur_step = None  # текущий StepBtn для OLED
         s.load_project()
         e = s.eng
 
-        root = BoxLayout(orientation="vertical", padding=(dp(6), dp(4)), spacing=dp(4))
-        hd = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        s.play = Btn("ПУСК", col=(.2, .5, .32, 1), size_hint_x=None, width=dp(96), fs="15sp")
+        root = BoxLayout(orientation="vertical", padding=(dp(5), dp(3)), spacing=dp(3))
+
+        # --- шапка: play + oled + bpm/cpu
+        hd = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(4))
+        s.play = Btn("ПУСК", col=(.18, .48, .3, 1), size_hint_x=None, width=dp(72), fs="14sp")
         s.play.bind(on_release=s.toggle)
-        s.bpm = Label(text="", color=TXT, font_size="15sp", bold=True)
-        s.cpu = Label(text="", color=MUTED, font_size="12sp", size_hint_x=None, width=dp(70))
+        s.oled = OLED(size_hint_x=1)
+        s.bpm = Label(text="", color=TXT, font_size="13sp", bold=True, size_hint_x=None, width=dp(70))
+        s.cpu = Label(text="", color=MUTED, font_size="11sp", size_hint_x=None, width=dp(52))
         hd.add_widget(s.play)
+        hd.add_widget(s.oled)
         hd.add_widget(s.bpm)
         hd.add_widget(s.cpu)
         root.add_widget(hd)
 
-        tb = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(3))
+        # --- треки
+        tb = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(2))
         s.tb = []
         for t in range(len(TRACKS)):
-            b = Btn(TRACKS[t], fs="13sp")
+            b = Btn(TRACKS[t], fs="12sp")
             b.bind(on_release=lambda b, t=t: s.sel_track(t))
             tb.add_widget(b)
             s.tb.append(b)
@@ -559,10 +497,11 @@ class GlukofonApp(App):
         s.box = BoxLayout()
         root.add_widget(s.box)
 
-        nv = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(3))
+        # --- навигация страниц
+        nv = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(2))
         s.nb = []
-        for i, nm in enumerate(["СЕКВ", "ЗВУК", "ЭФФЕКТЫ", "МАСТЕР"]):
-            b = Btn(nm, fs="13sp")
+        for i, nm in enumerate(["СЕКВ", "ЗВУК", "ЭФФ", "МАСТЕР"]):
+            b = Btn(nm, fs="12sp")
             b.bind(on_release=lambda b, i=i: s.show(i))
             nv.add_widget(b)
             s.nb.append(b)
@@ -572,7 +511,7 @@ class GlukofonApp(App):
         s.status = Label(text="")
         s.refresh_tracks()
         s.show(0)
-        Clock.schedule_interval(s.tick, 1 / 20)
+        Clock.schedule_interval(s.tick, 1 / 18)
         Clock.schedule_interval(s.save_project, 30)
         threading.Thread(target=audio_loop, args=(e,), daemon=True).start()
         return root
@@ -584,7 +523,12 @@ class GlukofonApp(App):
         except Exception:
             pass
 
-    # --- навигация
+    def oled_update(s, stepbtn):
+        s.cur_step = stepbtn
+        if stepbtn:
+            v = stepbtn.d[stepbtn.key]
+            s.oled.show(stepbtn.name, stepbtn.fmt(v))
+
     def refresh_tracks(s):
         for t, b in enumerate(s.tb):
             muted = s.eng.mute[t]
@@ -596,7 +540,7 @@ class GlukofonApp(App):
                 b.setcol(PANEL2 if not muted else PANEL)
                 b.color = TXT if not muted else MUTED
         for i, b in enumerate(s.nb):
-            b.setcol(PANEL2 if i != s.page else (.3, .32, .4, 1))
+            b.setcol(PANEL2 if i != s.page else (.28, .3, .38, 1))
 
     def sel_track(s, t):
         if t == s.t:
@@ -604,10 +548,6 @@ class GlukofonApp(App):
         else:
             s.t = t
         s.refresh_tracks()
-        s.show(s.page)
-
-    def set_lane(s, ln):
-        s.lane = ln
         s.show(s.page)
 
     def show(s, page):
@@ -624,98 +564,175 @@ class GlukofonApp(App):
         else:
             s.box.add_widget(s.master_page())
 
-    def drum_lane_row(s):
-        row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(3))
-        for ln in range(6):
-            b = Btn(LANE_NAMES[ln], col=TCOL[4] if ln == s.lane else PANEL2, fs="12sp")
-            b.color = (0, 0, 0, 1) if ln == s.lane else TXT
-            b.bind(on_release=lambda b, ln=ln: (s.eng.audition(4, ln, 1), s.set_lane(ln)))
-            row.add_widget(b)
-        return row
-
     def sound_page(s):
         e, t = s.eng, s.t
         k, col = KIND[t], TCOL[t]
-        box = BoxLayout(orientation="vertical", spacing=dp(6))
-        if k == "syn":
-            box.add_widget(knob_grid(e.P[t], SYN_KNOBS, 4, col))
-        elif k == "drum":
-            box.add_widget(s.drum_lane_row())
-            box.add_widget(knob_grid(e.D[s.lane], DRUM_KNOBS, 5, col, size_hint_y=.3))
-            box.add_widget(Widget())
-        elif k == "samp":
-            wv = WaveView(e.samp, col, size_hint_y=.26)
-            s.wv = wv
+        box = BoxLayout(orientation="vertical", spacing=dp(4))
 
-            def cb():
-                wv.redraw()
-            box.add_widget(wv)
-            r = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(3))
-            for txt, fn in (("ЗАПИСЬ МИК", s.rec_mic), ("РЕСЭМПЛ 4с", s.rec_resample),
-                            ("ПРОБА", lambda *a: e.audition(5, 0, 0))):
-                b = Btn(txt, fs="12sp")
-                b.bind(on_release=fn)
+        if k == "fm":
+            specs = [
+                ("mod", "МОД", 0.4, pct),
+                ("fb", "ОБР.СВЯЗЬ", 0.15, pct),
+                ("ratio", "RATIO", 0.35, lambda v: f"{.5 + v * 3.5:.1f}"),
+                ("algo", "АЛГО", 0.2, lambda v: str(1 + int(v * 7.99))),
+                ("atk", "АТАКА", 0.05, _ms),
+                ("decay", "ДЕКЕЙ", 0.35, _ms),
+                ("drop", "ПАДЕНИЕ", 0.25, pct),
+                ("cut", "СРЕЗ", 0.55, _hz),
+                ("res", "РЕЗ", 0.3, pct),
+                ("env", "ЭНВ>СРЕЗ", 0.4, pct),
+                ("selfosc", "САМОВОЗБ", 0.0, pct),
+            ]
+            g = GridLayout(cols=3, spacing=dp(2))
+            for key, label, dflt, fmt in specs:
+                g.add_widget(StepBtn(e.P[t], key, label, fmt, dflt, col, s.oled_update))
+            box.add_widget(g)
+
+        elif k == "samp":
+            # слоты / папки
+            r = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(2))
+            for i in range(8):
+                b = Btn(str(i + 1), col=ACC if i == e.samp.folder else PANEL2, fs="12sp")
+                b.color = (0, 0, 0, 1) if i == e.samp.folder else TXT
+                b.bind(on_release=lambda b, i=i: s.set_slot(i))
                 r.add_widget(b)
             box.add_widget(r)
-            s.status = Label(text="", color=MUTED, font_size="12sp", size_hint_y=None, height=dp(22))
+
+            r2 = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(2))
+            for txt, fn in (("ЗАПИСЬ 3с", s.rec_mic), ("РЕСЭМПЛ", s.rec_resample),
+                            ("ПРОБА", lambda *a: e.audition(4, 0))):
+                b = Btn(txt, fs="11sp")
+                b.bind(on_release=fn)
+                r2.add_widget(b)
+            box.add_widget(r2)
+            s.status = Label(text="", color=MUTED, font_size="11sp", size_hint_y=None, height=dp(18))
             box.add_widget(s.status)
-            box.add_widget(knob_grid(e.P[5], SAMP_KNOBS, 4, col, cb=cb, size_hint_y=.5))
-        else:
-            box.add_widget(knob_grid(e.P[6], GLIT_KNOBS, 4, col, size_hint_y=.25))
-            txt = ("Шаги этого трека запускают глитч на ШИНЕ.\n"
-                   "Пустите треки в шину: ЭФФЕКТЫ > ГЛИТЧ-ШИНА.\n"
-                   "В режиме НОТА тяни шаг вверх/вниз - тип:\n\n"
-                   "1 СТАТ  повтор куска\n2 РЕВ   реверс куска\n3 ФРИЗ  заморозка зерна\n"
-                   "4 ТЕЙП  остановка ленты\n5 КРАШ  биткраш\n6 ЧОП   нарезка гейтом\n"
-                   "7 СКРМ  перемешивание\n8 ПИТЧ  зацикл. с другой скоростью\n\n"
-                   "СЛУЧ - шанс случайного глитча на пустых шагах.")
-            lb = Label(text=txt, color=MUTED, font_size="13sp", halign="left", valign="top")
-            lb.bind(size=lambda w, sz: setattr(w, "text_size", sz))
-            box.add_widget(lb)
+
+            specs = [
+                ("start", "СТАРТ", 0.0, pct),
+                ("len", "ДЛИНА", 0.7, pct),
+                ("tune", "ТОН", 0.5, lambda v: f"{(v - .5) * 24:+.0f}"),
+                ("rev", "РЕВЕРС", 0.0, lambda v: "ВКЛ" if v > .5 else "ВЫКЛ"),
+                ("slot", "СЛОТ", 0.0, lambda v: str(1 + int(v * 7.99))),
+            ]
+            g = GridLayout(cols=3, spacing=dp(2))
+            for key, label, dflt, fmt in specs:
+                if key == "rev":
+                    g.add_widget(Toggle("РЕВЕРС", e.P[4], "rev", col))
+                else:
+                    g.add_widget(StepBtn(e.P[4], key, label, fmt, dflt, col, s.oled_update))
+            box.add_widget(g)
+
+        else:  # saw
+            specs = [
+                ("detune", "ДЕТЮН", 0.35, pct),
+                ("voices", "ГОЛОСА", 0.6, lambda v: str(3 + int(v * 4.99))),
+                ("atk", "АТАКА", 0.08, _ms),
+                ("decay", "ДЕКЕЙ", 0.5, _ms),
+                ("cut", "СРЕЗ", 0.6, _hz),
+                ("res", "РЕЗ", 0.2, pct),
+                ("selfosc", "САМОВОЗБ", 0.0, pct),
+            ]
+            g = GridLayout(cols=3, spacing=dp(2))
+            for key, label, dflt, fmt in specs:
+                g.add_widget(StepBtn(e.P[5], key, label, fmt, dflt, col, s.oled_update))
+            box.add_widget(g)
+
         return box
+
+    def set_slot(s, i):
+        s.eng.samp.folder = i
+        s.eng.P[4]["slot"] = i / 7.0
+        s.show(1)
 
     def fx_page(s):
         e, t = s.eng, s.t
-        box = BoxLayout(orientation="vertical", spacing=dp(6))
-        if KIND[t] == "glit":
-            lb = Label(text="У трека ГЛИТЧ нет своего звука.\nВыбери другой трек и подними ГЛИТЧ-ШИНУ,\n"
-                            "чтобы пропустить его через глитч.",
-                       color=MUTED, font_size="14sp", halign="center")
-            box.add_widget(lb)
-        else:
-            box.add_widget(knob_grid(e.fx[t], FX_KNOBS, 3, TCOL[t]))
+        col = TCOL[t]
+        box = BoxLayout(orientation="vertical", spacing=dp(4))
+        specs = [
+            ("vol", "УРОВЕНЬ", 0.75, pct),
+            ("pan", "ПАН", 0.5, lambda v: f"{int((v - .5) * 200):+d}"),
+            ("drive", "ДРАЙВ", 0.0, pct),
+            ("echo", "ЭХО", 0.1, pct),
+            ("rev", "РЕВЕРБ", 0.1, pct),
+            ("hit_fx", "УДАР-FX", 0.0, pct),
+        ]
+        g = GridLayout(cols=3, spacing=dp(2))
+        for key, label, dflt, fmt in specs:
+            g.add_widget(StepBtn(e.fx[t], key, label, fmt, dflt, col, s.oled_update))
+        box.add_widget(g)
         return box
 
     def master_page(s):
-        return knob_grid(s.eng.M, MASTER_KNOBS, 4, ACC)
+        """Кривой мастер-пульт: асимметричная раскладка."""
+        e = s.eng
+        box = BoxLayout(orientation="vertical", spacing=dp(3))
+
+        # верхний ряд — темп и свинг крупнее
+        r1 = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(3))
+        r1.add_widget(StepBtn(e.M, "tempo", "ТЕМП", lambda v: str(int(70 + v * 230)), 0.45, ACC, s.oled_update))
+        r1.add_widget(StepBtn(e.M, "swing", "СВИНГ", pct, 0.0, ACC, s.oled_update))
+        r1.add_widget(StepBtn(e.M, "chaos", "ХАОС", pct, 0.1, AMBER, s.oled_update))
+        box.add_widget(r1)
+
+        # средний кривой ряд
+        r2 = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(3))
+        r2.add_widget(StepBtn(e.M, "vol", "ГРОМК", pct, 0.8, ACC, s.oled_update, size_hint_x=1.3))
+        r2.add_widget(StepBtn(e.M, "drive", "ДРАЙВ", pct, 0.15, ACC, s.oled_update))
+        r2.add_widget(StepBtn(e.M, "width", "ШИРИНА", pct, 0.55, ACC, s.oled_update, size_hint_x=.8))
+        box.add_widget(r2)
+
+        # эхо / реверб
+        r3 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(2))
+        r3.add_widget(StepBtn(e.M, "etime", "ЭХО ТАКТ", lambda v: ["1/16","1/8","3/16","1/4","3/8","1/2"][min(5, int(v * 5.99))], 0.5, PANEL2, s.oled_update))
+        r3.add_widget(StepBtn(e.M, "efb", "ЭХО ОБР", pct, 0.4, PANEL2, s.oled_update))
+        r3.add_widget(StepBtn(e.M, "rsize", "РЕВ РАЗМ", pct, 0.45, PANEL2, s.oled_update))
+        r3.add_widget(StepBtn(e.M, "rfb", "РЕВ ХВОСТ", pct, 0.5, PANEL2, s.oled_update))
+        box.add_widget(r3)
+
+        # просадка питания — отдельно, «криво»
+        r4 = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))
+        r4.add_widget(Widget(size_hint_x=.25))
+        r4.add_widget(StepBtn(e.M, "sag", "ПРОСАДКА", pct, 0.25, AMBER, s.oled_update, size_hint_x=1.2))
+        r4.add_widget(Widget(size_hint_x=.55))
+        box.add_widget(r4)
+
+        tip = Label(text="тяни кнопку вверх/вниз · двойной тап = сброс",
+                    color=MUTED, font_size="11sp", size_hint_y=None, height=dp(20))
+        box.add_widget(tip)
+        return box
 
     # --- транспорт
     def toggle(s, *a):
         if s.eng.playing:
             s.eng.stop()
             s.play.text = "ПУСК"
-            s.play.setcol((.2, .5, .32, 1))
+            s.play.setcol((.18, .48, .3, 1))
         else:
             s.eng.start()
             s.play.text = "СТОП"
-            s.play.setcol((.7, .28, .28, 1))
+            s.play.setcol((.7, .26, .26, 1))
 
     def tick(s, dt):
         e = s.eng
         bpm = int(70 + e.M["tempo"] * 230)
-        txt = f"{bpm} BPM"
+        txt = f"{bpm}"
         if s.bpm.text != txt:
             s.bpm.text = txt
-        c = f"CPU {int(e.load * 100)}%"
+        c = f"{int(e.load * 100)}%"
         if s.cpu.text != c:
             s.cpu.text = c
+        # power indicator on oled if idle
+        if s.cur_step is None and not s.eng.playing:
+            pwr = int(e.power * 100)
+            s.oled.show("ПИТАНИЕ", f"{pwr}%")
         if s.page == 0:
             if e.dirty:
                 e.dirty = False
                 s.seq.reload()
             s.seq.update_head()
             s._n = getattr(s, "_n", 0) + 1
-            if s._n % 10 == 0:
+            if s._n % 8 == 0:
                 s.seq.refresh_pat()
         else:
             e.dirty = False
@@ -725,30 +742,30 @@ class GlukofonApp(App):
         if s.recording:
             return
         s.recording = True
-        s.status.text = "ЗАПИСЬ 3с..."
+        s.status.text = "запись 3с..."
         threading.Thread(target=s._rec_thread, daemon=True).start()
 
     def _rec_thread(s):
         try:
             a = record_mic(3.0)
-            s.eng.samp.set(a)
-            msg = "готово: запись с микрофона"
+            slot = s.eng.samp.folder
+            s.eng.samp.set_slot(slot, a)
+            msg = f"готово → слот {slot + 1}"
         except Exception as ex:
-            msg = "микрофон: " + str(ex)[:60]
+            msg = "мик: " + str(ex)[:50]
         Clock.schedule_once(lambda dt: s._rec_done(msg))
 
     def _rec_done(s, msg):
         s.recording = False
         s.status.text = msg
         s.save_sample()
-        if s.page == 1 and KIND[s.t] == "samp":
-            s.wv.redraw()
 
     def rec_resample(s, *a):
-        s.eng.samp.set(s.eng.resample(4.0))
-        s.status.text = "готово: ресэмпл мастера"
+        data = s.eng.resample(3.0)
+        slot = s.eng.samp.folder
+        s.eng.samp.set_slot(slot, data)
+        s.status.text = f"ресэмпл → слот {slot + 1}"
         s.save_sample()
-        s.wv.redraw()
 
     # --- сохранение
     def _p(s, name):
@@ -760,7 +777,8 @@ class GlukofonApp(App):
 
     def save_sample(s):
         try:
-            np.save(s._p("sample.npy"), s.eng.samp.buf)
+            for i in range(8):
+                np.save(s._p(f"slot{i}.npy"), s.eng.samp.slots[i])
         except Exception as ex:
             print("save sample:", ex)
 
@@ -778,8 +796,9 @@ class GlukofonApp(App):
         except Exception as ex:
             print("load:", ex)
         try:
-            a = np.load(s._p("sample.npy"))
-            s.eng.samp.set(a)
+            for i in range(8):
+                a = np.load(s._p(f"slot{i}.npy"))
+                s.eng.samp.set_slot(i, a)
         except Exception:
             pass
 
