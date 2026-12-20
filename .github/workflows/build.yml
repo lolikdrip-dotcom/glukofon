@@ -14,9 +14,13 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+          sudo apt install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev gettext aidl
           pip install --upgrade pip
           pip install --upgrade buildozer python-for-android cython==0.29.33
+      - name: Install Android SDK build-tools
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "build-tools;33.0.2"
       - name: Build APK
         run: |
           rm -rf .buildozer

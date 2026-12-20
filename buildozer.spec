@@ -11,6 +11,7 @@ fullscreen = 1
 android.archs = armeabi-v7a
 android.api = 33
 android.build_tools_version = 33.0.2
+android.skip_update = True
 android.minapi = 24
 android.accept_sdk_license = True
 
