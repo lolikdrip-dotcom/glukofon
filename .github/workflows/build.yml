@@ -7,8 +7,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Build APK
-        run: chmod -R a+rwX . && docker run --rm -v "$PWD":/home/user/hostcwd -w /home/user/hostcwd kivy/buildozer:stable android debug
+      - uses: ArtemSBulgakov/buildozer-action@v1
+        with:
+          command: buildozer android debug
+          buildozer_version: stable
       - uses: actions/upload-artifact@v4
         with:
           name: glukofon-apk

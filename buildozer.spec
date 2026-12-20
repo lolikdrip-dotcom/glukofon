@@ -11,6 +11,7 @@ fullscreen = 1
 android.archs = armeabi-v7a
 android.api = 33
 android.minapi = 24
+android.ndk = 25b
 android.accept_sdk_license = True
 
 [buildozer]
