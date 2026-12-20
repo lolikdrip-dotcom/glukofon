@@ -5,7 +5,7 @@ package.domain = org.glitch
 source.dir = .
 source.include_exts = py
 version = 0.1
-requirements = python3,kivy,numpy,pyjnius
+requirements = python3,kivy,pyjnius==1.4.0,numpy
 orientation = portrait
 fullscreen = 1
 android.archs = armeabi-v7a
