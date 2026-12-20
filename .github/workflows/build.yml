@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-- name: Build APK
-run: chmod -R a+rwX . && docker run --rm -v "$PWD":/app -w /app kivy/buildozer:latest buildozer android debug
+      - name: Build APK
+        run: chmod -R a+rwX . && docker run --rm -v "$PWD":/app -w /app kivy/buildozer:latest buildozer android debug
       - uses: actions/upload-artifact@v4
         with:
           name: glukofon-apk
