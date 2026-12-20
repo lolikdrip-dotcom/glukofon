@@ -5,10 +5,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      APP_ANDROID_ARCH: armeabi-v7a
     steps:
       - uses: actions/checkout@v4
-      - name: Clean cache
-        run: buildozer android clean
       - uses: ArtemSBulgakov/buildozer-action@v1
         with:
           command: buildozer android debug
