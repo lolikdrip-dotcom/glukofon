@@ -1,732 +1,1348 @@
-"""ГЛЮКОФОН v0.3 — лёгкий эмулятор трёх железяк.
-FM (Model Cycles spirit) + Sampler (Volca Sample 2 spirit) + SuperSaw.
-Только numpy. Потокобезопасный, быстрый IIR-фильтр для armeabi-v7a,
-кроссфейды, просадка питания, самовозбуждение, эффекты на удары.
+"""ГЛЮКОФОН 2: движок трёх приборов (FM / сэмплер / суперсо). Только numpy.
+
+Потокобезопасность: UI-поток ничего не меняет в состоянии напрямую, а кладёт команды
+в очередь (Engine.post). Аудиопоток разбирает очередь в начале каждого блока.
 """
+import copy
 import math
+import os
 import random
+import struct
 import threading
 import time
+import wave
+from collections import deque
 
 import numpy as np
 
 SR = 22050
-BLK = 512
-NSTEP = 16
-NPAT = 8
+BLK = 768
 F32 = np.float32
 TAU = 2 * math.pi
+A64 = np.arange(BLK * 2, dtype=np.float64)
+A32i = np.arange(BLK * 2, dtype=np.int32)
+A32f = np.arange(BLK * 2, dtype=F32)
+NOISE = np.random.RandomState(5).uniform(-1, 1, SR).astype(F32)
+XF = 128  # кроссфейд при перезапуске голоса, сэмплов
 
-TRACKS = ["FM1", "FM2", "FM3", "FM4", "SAMP", "SAW"]
-KIND = ["fm", "fm", "fm", "fm", "samp", "saw"]
-NT = 6
 
-NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+def noise(off, m):
+    return NOISE[(off + A32i[:m]) % SR]
 
-SCALES = [
-    ("ХРОМАТ", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
-    ("МАЖОР", [0, 2, 4, 5, 7, 9, 11]),
-    ("МИНОР", [0, 2, 3, 5, 7, 8, 10]),
-    ("ДОРИЙ", [0, 2, 3, 5, 7, 9, 10]),
-    ("ПЕНТ-МИН", [0, 3, 5, 7, 10]),
-    ("БЛЮЗ", [0, 3, 5, 6, 7, 10]),
-    ("ХИРАДЗЁШИ", [0, 2, 3, 7, 8]),
+
+def ramp(a, b, n):
+    if abs(a - b) < 1e-5:
+        return F32(b)
+    return (a + (b - a) * A32f[:n] / n).astype(F32)
+
+
+NOTE_N = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+
+def note_name(m):
+    return f"{NOTE_N[m % 12]}{m // 12 - 1}"
+
+
+# ======================================================================
+# БЫСТРЫЙ ФИЛЬТР (замкнутая форма рекурсии, без циклов по сэмплам и без scipy)
+# 2-полюсной НЧ = комплексный однополюсник + FIR-числитель. Блоки по CH сэмплов.
+# ======================================================================
+CH = 128
+_N1 = np.arange(1, CH + 1, dtype=np.float64)
+_LP = {}
+_OP = {}
+
+
+def _lp_coef(fc, res):
+    fc = min(max(fc, 20.0), SR * .42)
+    key = (int(round(math.log2(fc) * 12)), int(min(res, 1.0) * 40))
+    e = _LP.get(key)
+    if e is not None:
+        return e
+    fc = 2 ** (key[0] / 12)
+    res = key[1] / 40
+    w0 = TAU * fc / SR
+    cw, sw = math.cos(w0), math.sin(w0)
+    if res < .92:
+        q = .6 + (res / .92) ** 3 * 40
+        al = sw / (2 * q)
+        a0 = 1 + al
+        r = min(math.sqrt((1 - al) / (1 + al)), .9995)
+        th = math.acos(max(-1.0, min(1.0, (2 * cw / a0) / (2 * r))))
+        th = max(th, w0 * .7, 2e-3)
+        b0 = (1 - cw) / 2 / a0
+        so = False
+    else:  # самовозбуждение: полюса чуть снаружи круга, амплитуду держит ограничитель
+        r = 1 + (res - .92) / .08 * .004
+        th = w0
+        b0 = (1 - cw) / 2
+        so = True
+    r = max(r, .35)
+    lr = math.log(r)
+    pw = np.exp(_N1 * (lr + 1j * th))
+    ipw = np.exp(-_N1 * (lr + 1j * th))
+    p = r * complex(math.cos(th), math.sin(th))
+    c = p / (r * math.sin(th))
+    lim = .3 / max(math.sin(th), 1e-3)
+    e = (pw, ipw, c, b0, so, lim)
+    if len(_LP) > 2500:
+        _LP.clear()
+    _LP[key] = e
+    return e
+
+
+class LP2:
+    """Резонансный НЧ 12 дБ/окт, на высокой резонансе самовозбуждается."""
+
+    def __init__(s):
+        s.v = 0j
+        s.w1 = s.w2 = 0.0
+
+    def run(s, x, fcs, res):
+        m = len(x)
+        out = np.empty(m, F32)
+        x64 = x.astype(np.float64)
+        k = 0
+        for a in range(0, m, CH):
+            b = min(m, a + CH)
+            B = b - a
+            fc = float(fcs[k]) if hasattr(fcs, "__len__") else float(fcs)
+            k += 1
+            pw, ipw, c, b0, so, lim = _lp_coef(fc, res)
+            xs = x64[a:b]
+            if so and s.v == 0j:
+                xs = xs.copy()
+                xs[0] += 1e-4
+            v = pw[:B] * (s.v + np.cumsum(xs * ipw[:B]))
+            sv = v[-1]
+            if so:
+                mag = abs(sv)
+                if mag > lim:
+                    sv = sv * (lim / mag)
+            s.v = sv
+            w = (c * v).imag
+            wx = np.empty(B + 2)
+            wx[0], wx[1], wx[2:] = s.w2, s.w1, w
+            s.w2, s.w1 = wx[-2], wx[-1]
+            y = b0 * (wx[2:] + 2 * wx[1:-1] + wx[:-2])
+            if so:
+                np.clip(y, -.9, .9, out=y)
+            out[a:b] = y
+        return out
+
+
+def _op_coef(fc):
+    fc = min(max(fc, 15.0), SR * .3)
+    key = int(round(math.log2(fc) * 12))
+    e = _OP.get(key)
+    if e is None:
+        a = math.exp(-TAU * 2 ** (key / 12) / SR)
+        a = max(a, .35)
+        e = (a, a ** _N1, a ** -_N1)
+        if len(_OP) > 600:
+            _OP.clear()
+        _OP[key] = e
+    return e
+
+
+class OnePole:
+    """Однополюсный фильтр: mode 'lp' или 'hp' (замкнутая форма)."""
+
+    def __init__(s, mode):
+        s.hp = mode == "hp"
+        s.y = 0.0
+        s.xl = 0.0
+
+    def run(s, x, fc):
+        m = len(x)
+        out = np.empty(m, F32)
+        x64 = x.astype(np.float64)
+        for a in range(0, m, CH):
+            b = min(m, a + CH)
+            B = b - a
+            f = float(fc[a // CH]) if hasattr(fc, "__len__") else float(fc)
+            al, pw, ipw = _op_coef(f)
+            xs = x64[a:b]
+            if s.hp:
+                d = np.empty(B)
+                d[0] = xs[0] - s.xl
+                d[1:] = xs[1:] - xs[:-1]
+                d *= al
+                y = pw[:B] * (s.y + np.cumsum(d * ipw[:B]))
+            else:
+                y = pw[:B] * (s.y + np.cumsum((1 - al) * xs * ipw[:B]))
+            s.y = float(y[-1])
+            s.xl = float(xs[-1])
+            out[a:b] = y
+        return out
+
+
+# ======================================================================
+# Моно-голос с кроссфейдом при перезапуске
+# ======================================================================
+class Mono:
+    def __init__(s):
+        s.v = None
+        s.dy = []  # [голос, сделано сэмплов, смещение старта в блоке]
+
+    def replace(s, newv, off):
+        old = s.v
+        if old is not None and old.alive():
+            s.dy.append([old, 0, off])
+        s.v = newv
+
+    def render(s, n, evs, handle, kenv=None):
+        out = None
+        pos = 0
+
+        def run(a, b):
+            nonlocal out
+            v = s.v
+            if v is None:
+                return
+            y = v.seg(b - a, None if kenv is None else kenv[a:b])
+            if y is None:
+                s.v = None
+                return
+            if out is None:
+                out = np.zeros(n, F32)
+            out[a:b] += y
+
+        for off, ev in evs:
+            if off > pos:
+                run(pos, off)
+                pos = off
+            handle(s, ev, off)
+        if pos < n:
+            run(pos, n)
+        keep = []
+        for d in s.dy:
+            c, done, st = d
+            m = min(n - st, XF - done)
+            y = c.seg(m, None) if m > 0 else None
+            if y is not None:
+                if out is None:
+                    out = np.zeros(n, F32)
+                out[st:st + m] += y * (1 - (done + A32f[:m]) / XF)
+                d[1] = done + m
+                d[2] = 0
+                if d[1] < XF:
+                    keep.append(d)
+        s.dy = keep
+        return out
+
+
+# ======================================================================
+# Описания параметров (общие для движка и интерфейса)
+# kind: c — ручка 0..1, d — выбор из списка, s — тумблер
+# ======================================================================
+def P_(v):
+    return str(int(v * 100))
+
+
+def _d(names):
+    return lambda v: names[min(len(names) - 1, int(v * len(names)))]
+
+
+def _sg(v):
+    return f"{int((v - .5) * 200):+d}"
+
+
+MACH = ["KICK", "SNARE", "HAT", "PERC", "TONE", "CHORD"]
+CHORDS = [("MAJ", [0, 4, 7]), ("MIN", [0, 3, 7]), ("SUS4", [0, 5, 7]),
+          ("MAJ7", [0, 4, 11]), ("MIN7", [0, 3, 10]), ("OCT", [0, 12, 19])]
+LFO_DEST = ["PTCH", "MOD", "CUT", "AMP", "RATI"]
+LFO_WAVE = ["SIN", "TRI", "SAW", "SQR"]
+DIVS = [.25, .5, .75, 1.0, 1.5, 2.0]
+DIV_N = ["1/16", "1/8", "3/16", "1/4", "3/8", "1/2"]
+SAW_CH = [("1", [0]), ("OCT", [0, 12]), ("5TH", [0, 7]), ("MIN", [0, 3, 7]), ("MAJ", [0, 4, 7])]
+BIND_N = ["FREE", "DUCK", "HIT"]
+
+FM_PAGES = {
+    "TRIG": [("note", "NOTE", .5, "c", lambda v: note_name(24 + int(round(v * 72)))),
+             ("vel", "VEL", .8, "c", lambda v: str(1 + int(round(v * 126)))),
+             ("prob", "PROB", 1.0, "c", lambda v: f"{int(round(v * 100))}%"),
+             ("nud", "NUDGE", .5, "c", _sg),
+             ("plen", "LEN", 1.0, "c", lambda v: str(1 + int(round(v * 15)))),
+             ("swing", "SWING", .0, "c", P_)],
+    "SRC1": [("ptch", "PTCH", .5, "c", lambda v: f"{(v - .5) * 48:+.1f}"),
+             ("rati", "RATIO", .3, "c", lambda v: f"{.5 + v * 7.5:.2f}"),
+             ("mod", "MOD", .4, "c", P_),
+             ("fdbk", "FDBK", .0, "c", P_),
+             ("mdec", "MDEC", .3, "c", lambda v: f"{int((.005 + v * v * 1.2) * 1000)}ms"),
+             ("pbnd", "PBND", .3, "c", P_)],
+    "SRC2": [("mach", "MACH", .0, "d", _d(MACH)),
+             ("harm", "HARM", .0, "d", _d([c[0] for c in CHORDS])),
+             ("nois", "NOIS", .1, "c", P_),
+             ("driv", "DRIV", .0, "c", P_),
+             ("crsh", "CRSH", .0, "c", P_),
+             ("fine", "FINE", .5, "c", _sg)],
+    "FLTR": [("base", "BASE", .0, "c", lambda v: f"{int(20 * 2 ** (v * 8))}"),
+             ("wdth", "WDTH", 1.0, "c", P_),
+             ("q", "Q", .1, "c", P_),
+             ("fenv", "ENV", .0, "c", P_),
+             ("fdec", "FDEC", .3, "c", lambda v: f"{int((.01 + v * v * 1.5) * 1000)}ms"),
+             ("keyt", "KEYT", .0, "c", P_)],
+    "AMP": [("atk", "ATK", .0, "c", lambda v: f"{int((.0005 + v * v * .3) * 1000)}ms"),
+            ("dec", "DEC", .35, "c", lambda v: f"{int((.01 + v * v * 1.6) * 1000)}ms"),
+            ("vol", "VOL", .8, "c", P_),
+            ("pan", "PAN", .5, "c", _sg),
+            ("dly", "DLY", .0, "c", P_),
+            ("rev", "REV", .0, "c", P_)],
+    "LFO": [("spd", "SPD", .3, "c", lambda v: f"{.1 + v * v * 40:.1f}Hz"),
+            ("dep", "DEPTH", .0, "c", P_),
+            ("dest", "DEST", .0, "d", _d(LFO_DEST)),
+            ("wave", "WAVE", .0, "d", _d(LFO_WAVE)),
+            ("fade", "FADE", .0, "c", P_),
+            ("trg", "TRIG", 1.0, "s", lambda v: "ON" if v > .5 else "OFF")],
+}
+FM_ORDER = ["TRIG", "SRC1", "SRC2", "FLTR", "AMP", "LFO"]
+STEP_KEYS = ("note", "vel", "prob", "nud", "swing")
+
+FM_DEF = [
+    dict(mach=.0, mod=.25, pbnd=.6, dec=.38, nois=.15, rati=.1, vol=.9),
+    dict(mach=.2, mod=.5, pbnd=.25, dec=.28, nois=.6, rati=.25, wdth=.9, vol=.75),
+    dict(mach=.4, mod=.8, rati=.5, dec=.1, nois=.5, base=.55, pbnd=0, vol=.55, dly=.25),
+    dict(mach=.6, mod=.55, rati=.2, pbnd=.3, dec=.3, nois=.0, vol=.7, rev=.2),
+    dict(mach=.8, mod=.4, rati=.2, dec=.45, vol=.7, dly=.2, rev=.15),
+    dict(mach=.99, mod=.3, rati=.15, dec=.7, atk=.2, wdth=.8, vol=.6, rev=.35),
+]
+MACH_F0 = [55.0, 190.0, 330.0, 220.0, 261.63, 130.81]
+MACH_PB = [5.0, 1.2, .0, 1.5, .0, .0]
+MACH_PK = [28.0, 45.0, 1.0, 20.0, 1.0, 1.0]
+
+SMP_SPECS = [
+    ("level", "LEVEL", .8, "c", P_), ("pan", "PAN", .5, "c", _sg),
+    ("pitch", "PITCH", .5, "c", lambda v: f"{(v - .5) * 48:+.1f}"),
+    ("start", "START", .0, "c", P_), ("len", "LENGTH", 1.0, "c", P_),
+    ("hicut", "HI CUT", 1.0, "c", lambda v: f"{int(300 * 2 ** (v * 5.2))}"),
+    ("speed", "SPEED", .5, "c", lambda v: f"x{2 ** ((v - .5) * 2):.2f}"),
+    ("atk", "ATTACK", .0, "c", lambda v: f"{int(v * v * 800)}ms"),
+    ("dec", "DECAY", 1.0, "c", lambda v: "HOLD" if v > .97 else f"{int((.02 + v * v * 2) * 1000)}ms"),
+]
+SMP_SW = [("rev", "REVERSE"), ("loop", "LOOP"), ("kick", "KICK"), ("rsnd", "REV SEND")]
+
+SAW_SPECS = [
+    ("det", "DETUNE", .45, "c", P_), ("mix", "MIX", .6, "c", P_),
+    ("cut", "CUTOFF", .45, "c", lambda v: f"{int(60 * 2 ** (v * 7))}"),
+    ("res", "RESO", .35, "c", P_), ("env", "ENV", .5, "c", P_),
+    ("dec", "DECAY", .35, "c", lambda v: f"{int((.05 + v * v * 1.5) * 1000)}ms"),
+    ("glide", "GLIDE", .2, "c", lambda v: f"{int(20 + v * 300)}ms"),
+    ("fx", "FX SEND", .2, "c", P_), ("vol", "VOL", .75, "c", P_),
+]
+SAW_DISC = [("chord", "CHORD", .0, "d", _d([c[0] for c in SAW_CH])),
+            ("oct", "OCT", .375, "d", lambda v: f"{min(3, int(v * 4)) - 1:+d}")]
+SAW_SW = [("hpf", "HPF", 0.0), ("sub", "SUB", 0.0), ("p4", "24dB", 1.0), ("on", "OSC", 1.0)]
+
+MST_SPECS = [
+    ("lvl_fm", "FM", .8, "c", P_), ("lvl_smp", "SMP", .8, "c", P_), ("lvl_saw", "SAW", .65, "c", P_),
+    ("rev", "REV", .3, "c", P_), ("dly", "DLY", .3, "c", P_),
+    ("dtime", "TIME", .5, "d", _d(DIV_N)), ("dfb", "FB", .45, "c", P_),
+    ("drive", "DRIVE", .2, "c", P_), ("sag", "SAG", .35, "c", P_), ("pwr", "POWER", 1.0, "c", P_),
+    ("duck", "DUCK", .5, "c", P_), ("pump", "PUMP", .3, "c", P_),
+    ("brev", "REV<K", .0, "d", _d(BIND_N)), ("bdly", "DLY<K", .0, "d", _d(BIND_N)),
+    ("bpm", "BPM", .45, "c", lambda v: str(int(70 + v * 230))),
+    ("rsize", "SIZE", .5, "c", P_),
 ]
 
-def pct(v):
-    return f"{int(v * 100)}"
 
-def _ms(v):
-    return f"{int((.01 + v * v * 1.4) * 1000)}мс"
-
-def _hz(v):
-    return f"{int(60 * 2 ** (v * 7))}"
-
-def scale_semi(d, sc):
-    o, i = divmod(int(d), len(sc))
-    return o * 12 + sc[i % len(sc)]
-
-def euclid(k, n, rot=0):
-    if k <= 0:
-        return [0] * n
-    return [1 if ((i + rot) * k) % n < k else 0 for i in range(n)]
-
-def midi_name(m):
-    return f"{NOTE_NAMES[m % 12]}{m // 12 - 1}"
+def defaults(specs):
+    return {k: d for k, _, d, _, _ in specs}
 
 
-class FastFilter:
-    __slots__ = ("lp", "bp", "q", "fc", "selfosc")
-
-    def __init__(self):
-        self.lp = 0.0
-        self.bp = 0.0
-        self.q = 0.5
-        self.fc = 800.0
-        self.selfosc = 0.0
-
-    def set(self, fc, res, selfosc=0.0):
-        self.fc = max(30.0, min(fc, SR * 0.45))
-        self.q = 0.4 + res * res * 12.0
-        self.selfosc = selfosc
-
-    def process_block(self, buf):
-        out = np.empty_like(buf)
-        f = 2.0 * math.sin(math.pi * min(self.fc / SR, 0.49))
-        q = max(0.05, 1.0 / self.q)
-        lp, bp = self.lp, self.bp
-        so = self.selfosc * 0.35
-        for i in range(len(buf)):
-            x = float(buf[i])
-            if so > 0.01:
-                x += bp * so
-            lp += f * bp
-            bp += f * (x - lp - bp * q)
-            if abs(lp) > 4.0:
-                lp = math.tanh(lp)
-            if abs(bp) > 4.0:
-                bp = math.tanh(bp)
-            out[i] = lp
-        self.lp, self.bp = lp, bp
-        return out.astype(F32)
+def new_trk(kind):
+    t = dict(on=[0] * 16, pl=[None] * 16)
+    if kind == "fm":
+        t.update(note=[60] * 16, vel=[100] * 16, prob=[100] * 16, nud=[0] * 16)
+    elif kind == "smp":
+        t.update(vel=[100] * 16)
+    else:
+        t.update(note=[0] * 16, acc=[0] * 16, sld=[0] * 16)
+    return t
 
 
+# ======================================================================
+# FM-прибор (Model:Cycles): 6 треков, p-lock, паттерны
+# ======================================================================
 class FMVoice:
-    __slots__ = ("age", "f0", "vel", "ratios", "algo", "P", "ph", "env", "filt")
+    def __init__(s, eng, pe, note, vel):
+        s.e, s.pp, s.vel = eng, pe, vel
+        mach = min(5, int(pe["mach"] * 6))
+        s.mach = mach
+        semis = note - 60 + (pe["ptch"] - .5) * 48 + (pe["fine"] - .5)
+        s.f0 = min(MACH_F0[mach] * 2 ** (semis / 12), 6000.0)
+        if mach == 5:
+            s.cr = np.array([2 ** (i / 12) for i in CHORDS[min(5, int(pe["harm"] * 6))][1]], F32)
+        elif mach == 2:
+            s.cr = np.array([1.0, 1.4471, 1.9265], F32)
+        else:
+            s.cr = np.ones(1, F32)
+        s.pc = np.zeros(len(s.cr), F32)
+        s.pm = 0.0
+        s.age = 0
+        s.dec = .01 + pe["dec"] ** 2 * 1.6
+        s.atk = .0005 + pe["atk"] ** 2 * .3
+        s.lp, s.hp = LP2(), OnePole("hp")
+        s.lph = random.random() if pe["trg"] < .5 else 0.0
+        s.lim = (s.dec * 6 + s.atk + .03) * SR
 
-    def __init__(self, P):
-        self.P = P
-        self.age = 1e9
-        self.f0 = 110.0
-        self.vel = 1.0
-        self.ratios = np.ones(4, F32)
-        self.algo = 0
-        self.ph = np.zeros(4, np.float64)
-        self.env = 0.0
-        self.filt = FastFilter()
+    def alive(s):
+        return s.age < s.lim
 
-    def trigger(self, f0, ratios, vel, algo=0):
-        self.f0 = max(20.0, f0)
-        self.ratios = np.asarray(ratios, F32)[:4]
-        if len(self.ratios) < 4:
-            self.ratios = np.pad(self.ratios, (0, 4 - len(self.ratios)), constant_values=1.0)
-        self.vel = vel
-        self.algo = algo % 8
-        self.age = 0
-        self.ph[:] = np.random.rand(4) * 0.01
-        self.env = 0.0
-        self.filt.lp = self.filt.bp = 0.0
-
-    def render(self, n, events):
-        P = self.P
-        if not events and self.age > (0.02 + P.get("decay", 0.4) ** 2 * 1.5) * SR * 5:
-            self.age += n
+    def seg(s, m, ks=None):
+        if s.age >= s.lim:
             return None
-        out = np.zeros(n, F32)
-        pos = 0
-        for off, ev in events:
-            if off > pos:
-                y = self._seg(off - pos)
-                if y is not None:
-                    out[pos:off] = y
-                pos = off
-            self.trigger(ev[1], ev[2], ev[3], ev[4] if len(ev) > 4 else 0)
-        if pos < n:
-            y = self._seg(n - pos)
-            if y is not None:
-                out[pos:] = y
-        return out
-
-    def _seg(self, m):
-        P = self.P
-        dec = 0.02 + P.get("decay", 0.4) ** 2 * 1.4
-        if self.age > dec * SR * 6:
-            self.age += m
-            return None
-        t = (self.age + np.arange(m, dtype=np.float64)) / SR
-        atk = 0.0006 + P.get("atk", 0.0) ** 2 * 0.2
-        env = np.exp(-t / dec) * (1.0 - np.exp(-t / atk)) * self.vel
-        drop = P.get("drop", 0.2)
-        f = self.f0 * (1.0 + drop * 5.0 * np.exp(-t * 28))
-        self.age += m
-
-        r = self.ratios
-        fb = P.get("fb", 0.15)
-        mod_idx = P.get("mod", 0.45) * 4.0
-        ph = self.ph.copy()
-        y = np.zeros(m, F32)
-
-        for i in range(m):
-            m3 = math.sin(TAU * ph[3]) * mod_idx * (0.6 + env[i] * 0.4)
-            m2 = math.sin(TAU * (ph[2] + m3 * 0.3)) * mod_idx * 0.7
-            if self.algo >= 4:
-                m1 = math.sin(TAU * (ph[1] + m2 + self.env * fb * 2.0)) * mod_idx
+        pp, e = s.pp, s.e
+        eco = e.eco
+        t = (s.age + A32f[:m]) * F32(1 / SR)
+        s.age += m
+        mach = s.mach
+        env = np.exp(t * F32(-1 / s.dec))
+        env *= np.minimum(F32(1), t * F32(1 / s.atk))
+        env *= F32(s.vel)
+        R = .5 + pp["rati"] * 7.5
+        idx = pp["mod"] * 8
+        dep = pp["dep"]
+        lf = None
+        pb = pp["pbnd"] * MACH_PB[mach]
+        f0 = s.f0 * e.pitch_mod
+        fenv = None
+        if dep > .02 and eco < 1:
+            ph = s.lph + (.1 + pp["spd"] ** 2 * 40) * t
+            wv = min(3, int(pp["wave"] * 4))
+            fr = ph % 1.0
+            lf = (np.sin(TAU * fr) if wv == 0 else (4 * np.abs(fr - .5) - 1) if wv == 1
+                  else (2 * fr - 1) if wv == 2 else np.where(fr < .5, F32(1), F32(-1))).astype(F32)
+            lf = lf * F32(dep) * np.minimum(F32(1), t * F32(1 / (.01 + pp["fade"] * 2)))
+            d = min(4, int(pp["dest"] * 5))
+            if d == 0:
+                fenv = 2 ** (lf * F32(.5))
+            elif d == 1:
+                idx = idx * (1 + lf)
+            elif d == 3:
+                env = env * (1 - F32(.5 * dep) + F32(.5) * lf)
+            elif d == 4:
+                R = R * (1 + F32(.3) * lf)
+        if pb > .01 or fenv is not None:
+            f = f0 * (1 + pb * np.exp(t * F32(-MACH_PK[mach]))) if pb > .01 else np.full(m, f0, F32)
+            if fenv is not None:
+                f = f * fenv
+            cum = np.cumsum(f.astype(F32)) * F32(1 / SR)
+        else:
+            cum = A32f[1:m + 1] * F32(f0 / SR)
+        ph = s.pc[:, None] + s.cr[:, None] * cum[None, :]
+        s.pc = ((s.pc + s.cr * cum[-1]) % 1.0).astype(F32)
+        ph %= F32(1.0)
+        arg = F32(TAU) * ph
+        if pp["mod"] > .02:
+            rc = F32(R) * cum if np.isscalar(R) else R * cum
+            pm = s.pm + rc
+            s.pm = float(pm[-1] % 1.0)
+            th = F32(TAU) * (pm % F32(1.0))
+            sn = np.sin(th)
+            mod = sn if pp["fdbk"] < .02 else np.sin(th + F32(pp["fdbk"] * 3) * sn)
+            menv = np.exp(t * F32(-1 / (.005 + pp["mdec"] ** 2 * 1.2)))
+            arg = arg + (np.asarray(idx * menv, F32) * mod)[None, :]
+        y = np.sin(arg)
+        if mach == 2:
+            y = np.sign(y)
+        y = y[0] if len(s.cr) == 1 else y.sum(0) * F32(1 / math.sqrt(len(s.cr)))
+        y = y * env
+        nz = pp["nois"]
+        if nz > .01 and eco < 2:
+            ntau = (.004, s.dec * .7, s.dec, .01, .01, .01)[mach]
+            n_ = noise(int(s.age) - m, m)
+            if mach in (1, 2):
+                n_ = np.concatenate(([F32(0)], np.diff(n_)))[:m] * F32(.7)
+            y = y + n_ * F32(nz * s.vel) * np.exp(t * F32(-1 / ntau))
+        hpf = 20 * 2 ** (pp["base"] * 8)
+        lpf = hpf * 2 ** (pp["wdth"] * 8)
+        if pp["base"] > .02 and eco < 1:
+            y = s.hp.run(y, hpf)
+        q = pp["q"]
+        fe = pp["fenv"]
+        if lpf < SR * .4 or q > .25 or fe > .02:
+            fcv = lpf * e.cut_mod * (s.f0 / 261.6) ** pp["keyt"]
+            if fe > .02:
+                fcv = fcv * 2 ** (fe * 5 * np.exp(t * F32(-1 / (.01 + pp["fdec"] ** 2 * 1.5))))
             else:
-                m1 = math.sin(TAU * (ph[1] + m2)) * mod_idx * 0.8
-            car = math.sin(TAU * (ph[0] + m1))
-            y[i] = car * env[i]
-            ph[0] += f[i] * r[0] / SR
-            ph[1] += f[i] * r[1] / SR
-            ph[2] += f[i] * r[2] / SR
-            ph[3] += f[i] * r[3] / SR
-            self.env = env[i]
-
-        self.ph = ph % 1.0
-
-        cut = 70 * 2 ** (P.get("cut", 0.55) * 6.5)
-        res = P.get("res", 0.25)
-        so = P.get("selfosc", 0.0)
-        env_amt = P.get("env", 0.35)
-        self.filt.set(cut * (1 + env_amt * 6 * math.exp(-t[0] / dec * 1.4)), res, so)
-        y = self.filt.process_block(y)
-        return (y * 0.45).astype(F32)
+                fcv = np.full(m, fcv, F32)
+            if lf is not None and min(4, int(pp["dest"] * 5)) == 2:
+                fcv = fcv * 2 ** (lf * 2)
+            y = s.lp.run(y, np.minimum(fcv, SR * .42)[::CH], q)
+        if pp["driv"] > .01:
+            y = np.tanh(y * F32(1 + pp["driv"] * 8))
+        if pp["crsh"] > .02 and eco < 1:
+            lv = 2 ** (int(3 + (1 - pp["crsh"]) * 10) - 1)
+            y = np.round(y * lv) / lv
+        return (y * F32(.8)).astype(F32)
 
 
-class SuperSawVoice:
-    __slots__ = ("age", "f0", "vel", "P", "ph", "filt")
+class FMDev:
+    def __init__(s, eng):
+        s.e = eng
+        s.P = []
+        for t in range(6):
+            p = {k: d for pg in FM_ORDER for k, _, d, _, _ in FM_PAGES[pg] if k not in STEP_KEYS}
+            p.update(FM_DEF[t])
+            s.P.append(p)
+        s.pat = [[new_trk("fm") for _ in range(6)] for _ in range(8)]
+        s.cp, s.pend = 0, None
+        s.mute = [False] * 6
+        s.cur = [-1] * 6
+        s.mono = [Mono() for _ in range(6)]
+        s.q = [[] for _ in range(6)]
+        s.rec = False
+        s.rec_step = 0
+        s.demo()
 
-    def __init__(self, P):
-        self.P = P
-        self.age = 1e9
-        self.f0 = 110.0
-        self.vel = 1.0
-        self.ph = np.zeros(7, np.float64)
-        self.filt = FastFilter()
+    def demo(s):
+        p = s.pat[0]
+        for i in range(16):
+            p[0]["on"][i] = 1 if i % 4 == 0 else 0
+            p[1]["on"][i] = 1 if i % 8 == 4 else 0
+            p[2]["on"][i] = 1 if i % 2 == 0 else 0
+            p[2]["vel"][i] = 110 if i % 4 == 2 else 70
+        for i, n in ((0, 60), (3, 63), (6, 67), (10, 58), (13, 65)):
+            p[4]["on"][i] = 1
+            p[4]["note"][i] = n
+        p[5]["on"][0] = p[5]["on"][8] = 1
+        p[5]["note"][8] = 58
+        p[3]["on"][7] = p[3]["on"][15] = 1
 
-    def trigger(self, f0, vel):
-        self.f0 = max(25.0, f0)
-        self.vel = vel
-        self.age = 0
-        self.ph = np.random.rand(7)
-        self.filt.lp = self.filt.bp = 0.0
+    def bar(s):
+        if s.pend is not None:
+            s.cp, s.pend = s.pend, None
 
-    def render(self, n, events):
-        P = self.P
-        if not events and self.age > (0.03 + P.get("decay", 0.5) ** 2 * 1.8) * SR * 4:
-            self.age += n
+    def tick(s, tk, at, dur):
+        for t in range(6):
+            L = 1 + int(round(s.P[t]["plen"] * 15))
+            i = tk % L
+            s.cur[t] = i
+            trk = s.pat[s.cp][t]
+            if not trk["on"][i] or s.mute[t]:
+                continue
+            if random.random() * 100 >= trk["prob"][i]:
+                continue
+            pe = dict(s.P[t])
+            if trk["pl"][i]:
+                pe.update(trk["pl"][i])
+            a = at + int(trk["nud"][i] / 100.0 * dur * .5)
+            s.fire(t, trk["note"][i], trk["vel"][i] / 127.0, pe, max(a, s.e.pos))
+
+    def fire(s, t, note, vel, pe, at):
+        s.q[t].append((at, (note, vel, pe)))
+        if min(5, int(pe["mach"] * 6)) == 0:
+            s.e.kicks.append(at)
+
+    def _handle(s, mono, ev, off):
+        note, vel, pe = ev
+        mono.replace(FMVoice(s.e, pe, note, vel), off)
+
+    def render(s, n, end, eb, rb):
+        L = np.zeros(n, F32)
+        R = np.zeros(n, F32)
+        e = s.e
+        for t in range(6):
+            q = s.q[t]
+            evs = []
+            if q:
+                now = [x for x in q if x[0] < end]
+                if now:
+                    s.q[t] = [x for x in q if x[0] >= end]
+                    now.sort(key=lambda x: x[0])
+                    evs = [(max(0, x[0] - e.pos), x[1]) for x in now]
+            y = s.mono[t].render(n, evs, s._handle)
+            if y is None:
+                continue
+            p = s.P[t]
+            vol = p["vol"]
+            th = p["pan"] * math.pi / 2
+            L += y * F32(vol * math.cos(th) * 1.414)
+            R += y * F32(vol * math.sin(th) * 1.414)
+            if p["dly"] > .01:
+                eb += y * F32(vol * p["dly"])
+            if p["rev"] > .01:
+                rb += y * F32(vol * p["rev"])
+        return L, R
+
+
+# ======================================================================
+# Сэмплер (Volca Sample 2): 10 партий, 100 ячеек, 16 шагов, motion = p-lock
+# ======================================================================
+def _gen_defaults():
+    rng = np.random.RandomState(11)
+    T = np.arange(SR * 2) / SR
+
+    def env(d, ln):
+        return np.exp(-np.arange(ln) / SR / d)
+
+    out = []
+    ln = int(.5 * SR); t = T[:ln]
+    out.append(("kick", np.sin(TAU * np.cumsum(50 * (1 + 5 * np.exp(-t * 30))) / SR) * env(.12, ln)))
+    ln = int(.35 * SR); t = T[:ln]
+    out.append(("snare", np.sin(TAU * 190 * t) * env(.05, ln) * .6 + np.diff(rng.uniform(-1, 1, ln + 1)) * env(.07, ln)))
+    ln = int(.12 * SR)
+    out.append(("hat", np.diff(rng.uniform(-1, 1, ln + 1)) * env(.02, ln)))
+    ln = int(.5 * SR)
+    out.append(("open", np.diff(rng.uniform(-1, 1, ln + 1)) * env(.15, ln)))
+    ln = int(.3 * SR)
+    ce = sum(np.where(np.arange(ln) / SR >= k * .011, env(.004, ln)[np.maximum(0, np.arange(ln) - int(k * .011 * SR))], 0) for k in range(3))
+    out.append(("clap", np.diff(rng.uniform(-1, 1, ln + 1)) * (ce + env(.06, ln) * .5)))
+    ln = int(.4 * SR); t = T[:ln]
+    out.append(("tom", np.sin(TAU * np.cumsum(110 * (1 + 1.5 * np.exp(-t * 18))) / SR) * env(.14, ln)))
+    ln = int(.06 * SR); t = T[:ln]
+    out.append(("rim", np.sin(TAU * 1700 * t) * env(.006, ln) + np.sin(TAU * 800 * t) * env(.01, ln)))
+    ln = int(.8 * SR); t = T[:ln]
+    out.append(("bass", np.tanh(2.5 * np.sin(TAU * 55 * t)) * env(.25, ln)))
+    ln = int(.9 * SR); t = T[:ln]
+    out.append(("stab", sum(np.sin(TAU * f * t + 2 * np.sin(TAU * f * .5 * t) * env(.2, ln)) for f in (220, 261.6, 329.6, 392)) * env(.28, ln) * .3))
+    ln = int(1.2 * SR); t = T[:ln]
+    out.append(("sweep", np.diff(rng.uniform(-1, 1, ln + 1)) * np.sin(math.pi * t / 1.2) ** 2))
+    res = []
+    for nm, a in out:
+        a = np.asarray(a, np.float64)
+        res.append((nm, (a / max(1e-6, np.abs(a).max()) * .9).astype(F32)))
+    return res
+
+
+class SmpVoice:
+    def __init__(s, buf, s0, sl, rate, vel, pe):
+        s.buf, s.s0, s.sl, s.rate, s.vel = buf, s0, sl, rate, vel
+        s.rev, s.loop = pe["rev"] > .5, pe["loop"] > .5
+        s.atk = pe["atk"] ** 2 * .8 * SR
+        s.dec = None if pe["dec"] > .97 else (.02 + pe["dec"] ** 2 * 2) * SR
+        s.hc = 300 * 2 ** (pe["hicut"] * 5.2)
+        s.lp = OnePole("lp") if pe["hicut"] < .98 else None
+        s.pos = 0.0
+        s.age = 0
+        s.done = False
+
+    def alive(s):
+        return not s.done
+
+    def seg(s, m, ks=None):
+        if s.done:
             return None
-        out = np.zeros(n, F32)
-        pos = 0
-        for off, ev in events:
-            if off > pos:
-                y = self._seg(off - pos)
-                if y is not None:
-                    out[pos:off] = y
-                pos = off
-            self.trigger(ev[1], ev[2])
-        if pos < n:
-            y = self._seg(n - pos)
-            if y is not None:
-                out[pos:] = y
-        return out
-
-    def _seg(self, m):
-        P = self.P
-        dec = 0.03 + P.get("decay", 0.5) ** 2 * 1.6
-        if self.age > dec * SR * 5:
-            self.age += m
-            return None
-        t = (self.age + np.arange(m, dtype=np.float64)) / SR
-        atk = 0.001 + P.get("atk", 0.05) ** 2 * 0.3
-        env = np.exp(-t / dec) * (1.0 - np.exp(-t / atk)) * self.vel
-        det = P.get("detune", 0.35) ** 2 * 0.018
-        n_voices = 3 + int(P.get("voices", 0.6) * 4.99)
-        self.age += m
-
-        y = np.zeros(m, F32)
-        for v in range(n_voices):
-            off = (v - (n_voices - 1) / 2) * det
-            ph = self.ph[v]
-            f = self.f0 * (1.0 + off)
-            for i in range(m):
-                ph += f / SR
-                if ph >= 1.0:
-                    ph -= 1.0
-                s = 2.0 * ph - 1.0
-                if ph < 0.01:
-                    s -= ph / 0.01
-                y[i] += s
-            self.ph[v] = ph
-        y /= math.sqrt(n_voices)
-        y *= env
-
-        cut = 80 * 2 ** (P.get("cut", 0.6) * 6)
-        res = P.get("res", 0.2)
-        so = P.get("selfosc", 0.0)
-        self.filt.set(cut, res, so)
-        y = self.filt.process_block(y.astype(F32))
-        return (y * 0.4).astype(F32)
-
-
-def default_sample():
-    n = int(SR * 1.2)
-    t = np.arange(n) / SR
-    y = np.zeros(n)
-    for f in (98.0, 130.8, 164.8, 196.0):
-        y += np.sin(TAU * (f * t + 1.5 * np.sin(TAU * f * 0.4 * t) * np.exp(-t * 4))) * np.exp(-t * 2.5)
-    rng = np.random.RandomState(5)
-    for st in (0.0, 0.35, 0.7):
-        i = int(st * SR)
-        ln = int(0.07 * SR)
-        y[i:i + ln] += np.diff(rng.uniform(-1, 1, ln + 1)) * np.exp(-np.arange(ln) / SR / 0.02) * 1.3
-    y = y / max(1e-6, np.max(np.abs(y))) * 0.85
-    return y.astype(F32)
-
-
-class Sampler:
-    __slots__ = ("P", "slots", "folder", "vs", "xfade", "lock")
-
-    def __init__(self, P):
-        self.P = P
-        self.slots = [default_sample() for _ in range(8)]
-        self.folder = 0
-        self.vs = []
-        self.xfade = 64
-        self.lock = threading.Lock()
-
-    def set_slot(self, idx, data):
-        a = np.asarray(data, F32)
-        if len(a) < 128:
-            return
-        pk = float(np.max(np.abs(a)))
-        with self.lock:
-            self.slots[idx % 8] = (a / max(pk, 1e-4) * 0.9).astype(F32)
-
-    def current(self):
-        return self.slots[self.folder % 8]
-
-    def render(self, n, events):
-        P = self.P
-        with self.lock:
-            for off, ev in events:
-                slot = ev[3] if len(ev) > 3 else self.folder
-                buf = self.slots[slot % 8]
-                rate = float(ev[1])
-                vel = float(ev[2])
-                if P.get("rev", 0) > 0.5:
-                    buf = buf[::-1].copy()
-                start = int(P.get("start", 0.0) * (len(buf) - 1))
-                length = max(64, int(P.get("len", 0.7) * len(buf)))
-                self.vs.append([buf, float(start), rate, vel, 0, length])
-            if not self.vs:
+        a = A64[:m]
+        p = s.pos + a * s.rate
+        sl = s.sl
+        N = len(s.buf)
+        if s.loop:
+            p = p % sl
+            ok = 1.0
+        else:
+            ok = (p < sl - 1).astype(F32)
+            if p[0] >= sl - 1:
+                s.done = True
                 return None
-            out = np.zeros(n, F32)
-            alive = []
-            for v in self.vs:
-                buf, pos, rate, vel, age, length = v
-                for i in range(n):
-                    if age >= length:
-                        break
-                    ip = int(pos)
-                    if 0 <= ip < len(buf) - 1:
-                        frac = pos - ip
-                        s = buf[ip] * (1 - frac) + buf[ip + 1] * frac
-                        fade = 1.0
-                        if age > length - self.xfade:
-                            fade = max(0.0, (length - age) / self.xfade)
-                        out[i] += s * vel * fade
-                    pos += rate
-                    age += 1
-                if age < length and 0 <= pos < len(buf):
-                    alive.append([buf, pos, rate, vel, age, length])
-            self.vs = alive
-            return out
+        j = (s.s0 + sl - 1 - p) if s.rev else (s.s0 + p)
+        j = np.clip(j, 0, N - 2)
+        i0 = j.astype(np.int32)
+        fr = (j - i0).astype(F32)
+        y = s.buf[i0] * (1 - fr) + s.buf[i0 + 1] * fr
+        if s.loop and sl > 4 * XF:  # кроссфейд шва лупа
+            zone = np.maximum(0.0, p - (sl - XF)) / XF
+            if zone.max() > 0:
+                j2 = np.clip(s.s0 + (sl - 1 - (p - sl)) if s.rev else (s.s0 + p - sl), 0, N - 2)
+                i2 = j2.astype(np.int32)
+                y2 = s.buf[i2] * (1 - (j2 - i2).astype(F32)) + s.buf[i2 + 1] * (j2 - i2).astype(F32)
+                z = zone.astype(F32)
+                y = y * (1 - z) + y2 * z
+        age = s.age + a
+        env = np.ones(m)
+        if s.atk > 1:
+            env = np.minimum(1.0, age / s.atk)
+        if s.dec:
+            env = env * np.exp(-age / s.dec)
+        if not s.loop:
+            env = env * np.minimum(1.0, np.maximum(sl - 1 - p, 0) / XF)
+        env = env.astype(F32) * F32(s.vel) * ok
+        s.pos += m * s.rate
+        if s.loop:
+            s.pos %= sl
+        elif s.pos >= sl - 1:
+            s.done = True
+        s.age += m
+        if s.dec and s.age > s.dec * 8:
+            s.done = True
+        y = y * env
+        if s.lp is not None:
+            y = s.lp.run(y, s.hc)
+        return y.astype(F32)
+
+
+class SmpDev:
+    def __init__(s, eng):
+        s.e = eng
+        s.slots = [None] * 100
+        for i, (nm, a) in enumerate(_gen_defaults()):
+            s.slots[i] = (nm, a)
+        s.P = []
+        for i in range(10):
+            p = defaults(SMP_SPECS)
+            p.update(rev=0.0, loop=0.0, kick=1.0 if i == 0 else 0.0, rsnd=0.0, mute=0.0, slot=i)
+            s.P.append(p)
+        s.P[1]["rsnd"] = 1.0
+        s.P[4]["rsnd"] = 1.0
+        s.pat = [[new_trk("smp") for _ in range(10)] for _ in range(8)]
+        s.cp, s.pend = 0, None
+        s.cur = -1
+        s.mono = [Mono() for _ in range(10)]
+        s.q = [[] for _ in range(10)]
+        s.demo()
+
+    def demo(s):
+        p = s.pat[0]
+        for i in range(16):
+            p[0]["on"][i] = 1 if i % 4 == 0 else 0
+            p[1]["on"][i] = 1 if i % 8 == 4 else 0
+            p[2]["on"][i] = 1 if i % 2 == 1 else 0
+        p[3]["on"][14] = 1
+        p[7]["on"][0] = p[7]["on"][6] = 1
+
+    def bar(s):
+        if s.pend is not None:
+            s.cp, s.pend = s.pend, None
+
+    def tick(s, tk, at, dur):
+        i = tk % 16
+        s.cur = i
+        for part in range(10):
+            trk = s.pat[s.cp][part]
+            if not trk["on"][i] or s.P[part]["mute"] > .5:
+                continue
+            pe = dict(s.P[part])
+            if trk["pl"][i]:
+                pe.update(trk["pl"][i])
+            s.fire(part, trk["vel"][i] / 127.0, pe, at)
+
+    def fire(s, part, vel, pe, at):
+        s.q[part].append((at, (vel, pe)))
+        if pe["kick"] > .5:
+            s.e.kicks.append(at)
+
+    def _handle(s, mono, ev, off):
+        vel, pe = ev
+        sl_ = s.slots[int(pe["slot"]) % 100]
+        if sl_ is None:
+            return
+        buf = sl_[1]
+        N = len(buf)
+        s0 = min(int(pe["start"] * (N - 1)), N - 300)
+        sl = max(256, min(int(pe["len"] * N), N - s0 - 1))
+        rate = 2 ** ((pe["pitch"] - .5) * 4) * 2 ** ((pe["speed"] - .5) * 2) * s.e.pitch_mod
+        mono.replace(SmpVoice(buf, s0, sl, rate, vel, pe), off)
+
+    def render(s, n, end, eb, rb):
+        L = np.zeros(n, F32)
+        R = np.zeros(n, F32)
+        e = s.e
+        for part in range(10):
+            q = s.q[part]
+            evs = []
+            if q:
+                now = [x for x in q if x[0] < end]
+                if now:
+                    s.q[part] = [x for x in q if x[0] >= end]
+                    now.sort(key=lambda x: x[0])
+                    evs = [(max(0, x[0] - e.pos), x[1]) for x in now]
+            y = s.mono[part].render(n, evs, s._handle)
+            if y is None:
+                continue
+            p = s.P[part]
+            lv = p["level"]
+            th = p["pan"] * math.pi / 2
+            L += y * F32(lv * math.cos(th) * 1.414)
+            R += y * F32(lv * math.sin(th) * 1.414)
+            if p["rsnd"] > .5:
+                rb += y * F32(lv * .8)
+        return L, R
+
+
+# ======================================================================
+# Super Saw (JP-8000): 7 пил, кривая детюна, моно-секвенсор с акцентом и слайдом
+# ======================================================================
+SAW_OFF = np.array([-.11002313, -.06288439, -.01952356, 0.0, .01991221, .06216538, .10745242])
+_DC = [10028.7312891634, -50818.8652045924, 111363.4808729368, -138150.6761080548, 106649.6679158292,
+       -53046.9642751875, 17019.9518580080, -3425.0836591318, 404.2703938388, -24.1878824391,
+       .6717417634, .0030115596]
+
+
+def det_curve(x):
+    return float(np.polyval(_DC, x))
+
+
+class SawVoice:
+    def __init__(s, eng, P, midi, acc, gate):
+        s.e, s.P = eng, P
+        s.f = s.ft = 440.0 * 2 ** ((midi - 69) / 12)
+        s.acc, s.gate = acc, gate
+        s.age = 0
+        s.ph = np.random.rand(7)
+        s.sph = 0.0
+        s.lp1, s.lp2, s.hp = LP2(), LP2(), OnePole("hp")
+        s.glide_to_t = .0
+
+    def alive(s):
+        return s.age < s.gate + .2 * SR
+
+    def slide(s, midi, gate):
+        s.ft = 440.0 * 2 ** ((midi - 69) / 12)
+        s.gate = s.age + gate
+        s.glide_to_t = 20 + s.P["glide"] * 300
+
+    def seg(s, m, ks=None):
+        if not s.alive():
+            return None
+        P, e = s.P, s.e
+        t = (s.age + A64[:m]) / SR
+        a = A64[:m]
+        if abs(s.ft - s.f) > .01:
+            tau = max(5.0, s.glide_to_t) / 1000 * SR / 3
+            fv = s.ft + (s.f - s.ft) * np.exp(-a / tau)
+            s.f = float(fv[-1])
+        else:
+            fv = np.full(m, s.ft)
+        fv = fv * e.pitch_mod
+        cum = np.cumsum(fv) / SR
+        ch = SAW_CH[min(4, int(P["chord"] * 5))][1] if e.eco < 2 else [0]
+        cr = np.array([2 ** (i / 12) for i in ch])
+        det = det_curve(P["det"])
+        rat = (cr[:, None] * (1 + det * SAW_OFF[None, :])).ravel()
+        mix = P["mix"]
+        gc = -.55366 * mix + .99785
+        gs = -.73764 * mix * mix + 1.2841 * mix + .044372
+        g = np.tile(np.array([gs, gs, gs, gc, gs, gs, gs]), len(cr))
+        if len(s.ph) != len(rat):
+            s.ph = np.random.rand(len(rat))
+        x = (s.ph[:, None] + rat[:, None] * cum[None, :]) % 1.0
+        s.ph = (s.ph + rat * cum[-1]) % 1.0
+        y = ((2 * x - 1) * g[:, None]).sum(0) * (1 / math.sqrt(len(rat)) * 1.2)
+        y = y.astype(F32)
+        if P["sub"] > .5:
+            ps = s.sph + .5 * cum
+            s.sph = float(ps[-1] % 1.0)
+            y = y + F32(.5) * np.sin(TAU * (ps % 1.0)).astype(F32)
+        if P["hpf"] > .5:
+            y = s.hp.run(y, float(np.minimum(fv[0] * .7, 2500)))
+        gs_ = s.gate / SR
+        tt = t
+        env = (1 - np.exp(-tt / .004)) * np.exp(-np.maximum(tt - gs_, 0) / .015)
+        env = env * (1 + .45 * s.acc)
+        base = 60 * 2 ** (P["cut"] * 7)
+        fe = np.exp(-tt / (.05 + P["dec"] ** 2 * 1.5))
+        fc = base * 2 ** (P["env"] * 4 * (1 + .7 * s.acc) * fe) * e.cut_mod
+        if ks is not None and e.M["pump"] > .01:
+            fc = fc * 2 ** (-e.M["pump"] * 3 * ks)
+        fcs = np.minimum(fc, SR * .42)[::CH]
+        y = s.lp1.run(y, fcs, P["res"])
+        if P["p4"] > .5 and e.eco < 1:
+            y = s.lp2.run(y, fcs, .05)
+        s.age += m
+        return (y * env.astype(F32) * F32(P["vol"] * .45)).astype(F32)
+
+
+class SawDev:
+    def __init__(s, eng):
+        s.e = eng
+        s.P = defaults(SAW_SPECS)
+        s.P.update({k: d for k, _, d, _, _ in SAW_DISC})
+        s.P.update({k: d for k, _, d in SAW_SW})
+        s.pat = [new_trk("saw") for _ in range(8)]
+        s.cp, s.pend = 0, None
+        s.cur = -1
+        s.mono = Mono()
+        s.q = []
+        s.last_on = False
+        s.demo()
+
+    def demo(s):
+        p = s.pat[0]
+        for i, n in ((0, 0), (2, 0), (3, 7), (4, 0), (6, 12), (8, 0), (10, 3), (11, 5), (12, 0), (14, 7)):
+            p["on"][i] = 1
+            p["note"][i] = n
+        p["acc"][3] = p["acc"][10] = 1
+        p["sld"][4] = p["sld"][11] = 1
+
+    def bar(s):
+        if s.pend is not None:
+            s.cp, s.pend = s.pend, None
+
+    def tick(s, tk, at, dur):
+        i = tk % 16
+        s.cur = i
+        p = s.pat[s.cp]
+        if p["on"][i] and s.P["on"] > .5:
+            midi = 36 + (min(3, int(s.P["oct"] * 4)) - 1) * 12 + p["note"][i]
+            s.q.append((at, (midi, p["acc"][i], p["sld"][i], int(dur * .72))))
+
+    def _handle(s, mono, ev, off):
+        midi, acc, sld, gate = ev
+        v = mono.v
+        if sld and v is not None and v.alive():
+            v.slide(midi, gate)
+        else:
+            mono.replace(SawVoice(s.e, s.P, midi, acc, gate), off)
+
+    def render(s, n, end, kenv):
+        e = s.e
+        evs = []
+        if s.q:
+            now = [x for x in s.q if x[0] < end]
+            if now:
+                s.q = [x for x in s.q if x[0] >= end]
+                now.sort(key=lambda x: x[0])
+                evs = [(max(0, x[0] - e.pos), x[1]) for x in now]
+        return s.mono.render(n, evs, s._handle, kenv)
+
+
+# ======================================================================
+# Эффекты
+# ======================================================================
+DLN = SR * 3
 
 
 class Echo:
-    def __init__(self, max_len=SR * 2):
-        self.buf = np.zeros(max_len, F32)
-        self.pos = 0
-        self.max_len = max_len
+    def __init__(s):
+        s.L = np.zeros(DLN, F32)
+        s.R = np.zeros(DLN, F32)
+        s.w = 0
 
-    def process(self, x, delay, fb):
+    def process(s, x, d, fb):
         n = len(x)
-        out = np.empty(n, F32)
-        d = max(1, min(int(delay), self.max_len - 1))
-        for i in range(n):
-            rpos = (self.pos - d) % self.max_len
-            y = self.buf[rpos]
-            self.buf[self.pos] = x[i] + y * fb
-            out[i] = y
-            self.pos = (self.pos + 1) % self.max_len
-        return out
+        idx = (s.w + A32i[:n]) % DLN
+        rd = (idx - d) % DLN
+        l, r = s.L[rd], s.R[rd]
+        s.L[idx] = np.tanh(x + F32(fb * .92) * r)
+        s.R[idx] = l * F32(.9)
+        s.w = (s.w + n) % DLN
+        return l, r
+
+
+RDEL = np.array([1013, 1229, 1427, 1613, 1801, 2039])
+RN = 4096
 
 
 class Reverb:
-    def __init__(self):
-        self.taps = [int(SR * x) for x in (0.029, 0.037, 0.053, 0.067, 0.079, 0.097)]
-        self.bufs = [np.zeros(t + 8, F32) for t in self.taps]
-        self.pos = [0] * len(self.taps)
+    def __init__(s):
+        s.b = np.zeros((6, RN), F32)
+        s.w = 0
+        s.ar = np.arange(6)[:, None]
 
-    def process(self, x, size, fb):
+    def process(s, x, size):
         n = len(x)
-        out = np.zeros(n, F32)
-        for ti, (tap, buf) in enumerate(zip(self.taps, self.bufs)):
-            d = max(1, int(tap * (0.4 + size * 1.2)))
-            p = self.pos[ti]
-            for i in range(n):
-                r = (p - d) % len(buf)
-                y = buf[r]
-                buf[p] = x[i] * 0.3 + y * fb * 0.7
-                out[i] += y
-                p = (p + 1) % len(buf)
-            self.pos[ti] = p
-        return (out * 0.25).astype(F32)
+        iw = (s.w + A32i[:n])[None, :] % RN
+        d = np.clip((RDEL * (.6 + size * .8)).astype(np.int64), BLK + 16, 3800)[:, None]
+        rd0 = s.b[s.ar, (iw - d) % RN]
+        rd1 = s.b[s.ar, (iw - d - 1) % RN]
+        s.b[s.ar, iw] = x[None, :] * F32(.5) + (rd0 + rd1) * F32(.5) * F32(.55 + size * .4)
+        s.w = (s.w + n) % RN
+        return (rd0[0] + rd0[2] + rd0[4]) * F32(.3), (rd0[1] + rd0[3] + rd0[5]) * F32(.3)
 
 
+# ======================================================================
+# WAV: загрузка / сохранение / обзор папок
+# ======================================================================
+def load_wav(path, max_sec=8.0):
+    with open(path, "rb") as f:
+        data = f.read(60_000_000)
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("не WAV")
+    pos, fmt, raw = 12, None, None
+    while pos + 8 <= len(data):
+        cid = data[pos:pos + 4]
+        sz = struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        body = data[pos + 8:pos + 8 + sz]
+        if cid == b"fmt ":
+            tag, ch, sr, _, _, bits = struct.unpack("<HHIIHH", body[:16])
+            if tag == 0xFFFE and len(body) >= 26:
+                tag = struct.unpack("<H", body[24:26])[0]
+            fmt = (tag, ch, sr, bits)
+        elif cid == b"data":
+            raw = body
+            break
+        pos += 8 + sz + (sz & 1)
+    if fmt is None or raw is None:
+        raise ValueError("битый WAV")
+    tag, ch, sr, bits = fmt
+    if tag == 1 and bits == 8:
+        a = (np.frombuffer(raw, np.uint8).astype(np.float32) - 128) / 128
+    elif tag == 1 and bits == 16:
+        a = np.frombuffer(raw[:len(raw) // 2 * 2], "<i2").astype(np.float32) / 32768
+    elif tag == 1 and bits == 24:
+        b = np.frombuffer(raw[:len(raw) // 3 * 3], np.uint8).reshape(-1, 3).astype(np.int32)
+        a = (((b[:, 0] << 8) | (b[:, 1] << 16) | (b[:, 2] << 24)) >> 8).astype(np.float32) / 8388608
+    elif tag == 1 and bits == 32:
+        a = np.frombuffer(raw[:len(raw) // 4 * 4], "<i4").astype(np.float32) / 2147483648
+    elif tag == 3 and bits == 32:
+        a = np.frombuffer(raw[:len(raw) // 4 * 4], "<f4").astype(np.float32)
+    elif tag == 3 and bits == 64:
+        a = np.frombuffer(raw[:len(raw) // 8 * 8], "<f8").astype(np.float32)
+    else:
+        raise ValueError(f"формат {tag}/{bits} не поддержан")
+    if ch > 1:
+        a = a[:len(a) // ch * ch].reshape(-1, ch).mean(1)
+    if sr != SR and len(a) > 1:
+        n = int(len(a) * SR / sr)
+        a = np.interp(np.arange(n) * (sr / SR), np.arange(len(a)), a).astype(np.float32)
+    a = a[:int(max_sec * SR)]
+    if len(a) < 300:
+        raise ValueError("слишком короткий")
+    return a.astype(F32)
+
+
+def save_wav(path, a):
+    d = (np.clip(a, -1, 1) * 32767).astype("<i2").tobytes()
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(d)
+
+
+def list_dir(path):
+    dirs, files = [], []
+    try:
+        for nm in sorted(os.listdir(path), key=str.lower):
+            if nm.startswith("."):
+                continue
+            fp = os.path.join(path, nm)
+            if os.path.isdir(fp):
+                dirs.append(nm)
+            elif nm.lower().endswith(".wav"):
+                files.append(nm)
+    except Exception:
+        pass
+    return dirs, files
+
+
+# ======================================================================
+# Движок
+# ======================================================================
 class Engine:
-    def __init__(self):
-        self.lock = threading.RLock()
-        self.M = {
-            "tempo": 0.45, "swing": 0.0, "chaos": 0.1, "vol": 0.8,
-            "drive": 0.15, "width": 0.55, "etime": 0.5, "efb": 0.4,
-            "rsize": 0.45, "rfb": 0.5, "sag": 0.25,
-        }
-        self.fx = []
-        for _ in range(NT):
-            self.fx.append({
-                "vol": 0.75, "pan": 0.5, "drive": 0.0, "echo": 0.1,
-                "rev": 0.1, "hit_fx": 0.0,
-            })
-        self.sq = []
-        for t in range(NT):
-            self.sq.append({"len": 1.0, "prob": 1.0, "oct": 0.5, "mut": 0.0})
-        self.P = []
-        for i in range(4):
-            self.P.append({
-                "mod": 0.4, "fb": 0.15, "ratio": 0.35, "atk": 0.05,
-                "decay": 0.35, "drop": 0.25, "cut": 0.55, "res": 0.3,
-                "env": 0.4, "selfosc": 0.0, "algo": 0.2,
-            })
-        self.P.append({
-            "start": 0.0, "len": 0.7, "tune": 0.5, "decay": 0.8,
-            "rev": 0.0, "slot": 0.0,
-        })
-        self.P.append({
-            "detune": 0.35, "voices": 0.6, "atk": 0.08, "decay": 0.5,
-            "cut": 0.6, "res": 0.2, "selfosc": 0.0,
-        })
+    def __init__(s):
+        s.cmds = deque()
+        s.M = defaults(MST_SPECS)
+        s.M["swing"] = 0.0
+        s.playing, s.alive = False, True
+        s.pos, s.tick, s.next_tick = 0, 0, 0.0
+        s.kicks = []
+        s.klast = None
+        s.ktau = .22
+        s.V = 1.0
+        s.pitch_mod = 1.0
+        s.cut_mod = 1.0
+        s.err = 0
+        s.eco = 0
+        s._slow = s._fast = 0
+        s.last_err = ""
+        s.load = 0.0
+        s.meter = 0.0
+        s.fm, s.smp, s.saw = FMDev(s), SmpDev(s), SawDev(s)
+        s.ech, s.rev = Echo(), Reverb()
+        s.ring = np.zeros(SR * 8, F32)
+        s.rw = 0
+        s._g = {}
+        s.rev_ch = 0.0
 
-        self.pat = [[[[0] * NSTEP, [0] * NSTEP] for _ in range(NT)] for _ in range(NPAT)]
-        self.cp = 0
-        self.pending = None
-        self.chain = 0
-        self.tonic = 9
-        self.scale = 2
-        self.mute = [False] * NT
-        self.playing = False
-        self.alive = True
-        self.pos = 0
-        self.tick = 0
-        self.next_tick = 0.0
-        self.q = [[] for _ in range(NT)]
-        self.aud = []
-        self.cur = [-1] * NT
-        self.dirty = False
-        self.load = 0.0
-        self.power = 1.0
+    # ---------- потокобезопасный вход
+    def post(s, fn, *a):
+        s.cmds.append((fn, a))
 
-        self.voices = [FMVoice(self.P[t]) for t in range(4)]
-        self.samp = Sampler(self.P[4])
-        self.saw = SuperSawVoice(self.P[5])
-        self.echo = Echo()
-        self.rev = Reverb()
-        self.ring = np.zeros(SR * 6, F32)
-        self.rw = 0
-        self._demo()
+    def _drain(s):
+        for _ in range(512):
+            try:
+                fn, a = s.cmds.popleft()
+            except IndexError:
+                return
+            try:
+                fn(*a)
+            except Exception as ex:  # аудио-поток не должен падать
+                s.err += 1
+                s.last_err = repr(ex)
 
-    def _demo(self):
-        p = self.pat[0]
-        for i in range(0, NSTEP, 4):
-            p[0][0][i] = 1
-            p[0][1][i] = -5
-        for i in range(4, NSTEP, 8):
-            p[1][0][i] = 1
-            p[1][1][i] = 0
-        for i in range(0, NSTEP, 2):
-            p[2][0][i] = 1 if i % 4 else 2
-            p[2][1][i] = 7
-        for i in (0, 6, 10, 14):
-            p[4][0][i] = 1
-            p[4][1][i] = 0
-        for i in (0, 8):
-            p[5][0][i] = 1
-            p[5][1][i] = 0
+    def call(s, fn, *a, timeout=1.0):
+        """Выполнить в аудио-потоке и дождаться результата (для сохранения)."""
+        box, ev = {}, threading.Event()
 
-    def nonempty(self, pi):
-        return any(any(g) for g, _ in self.pat[pi])
+        def f():
+            box["r"] = fn(*a)
+            ev.set()
+        s.post(f)
+        if not ev.wait(timeout):
+            box["r"] = fn(*a)
+        return box.get("r")
 
-    def lane_data(self, t):
-        return self.pat[self.cp][t]
-
-    def set_pattern(self, pi):
-        with self.lock:
-            if self.playing:
-                self.pending = pi if pi != self.cp else None
-            else:
-                self.cp = pi
-                self.pending = None
-                self.dirty = True
-
-    def clear_lane(self, t):
-        g, n = self.pat[self.cp][t]
-        for i in range(NSTEP):
-            g[i] = 0
-
-    def shift_lane(self, t, d):
-        g, n = self.pat[self.cp][t]
-        d %= NSTEP
-        g[:], n[:] = g[-d:] + g[:-d], n[-d:] + n[:-d]
-
-    def randomize(self, t):
-        g, n = self.pat[self.cp][t]
-        k = KIND[t]
-        if k == "fm":
-            dens = random.randint(3, 9)
-            bar = euclid(dens, 16, random.randrange(8))
-            motif = [random.choice([-7, -5, -3, 0, 2, 4, 5, 7]) for _ in range(random.randint(3, 6))]
-        elif k == "samp":
-            bar = euclid(random.randint(2, 6), 16, random.randrange(4))
-            motif = [0] * 8
+    # ---------- команды (вызываются в аудио-потоке через post)
+    def set_param(s, dev, trk, key, val):
+        if dev == "fm":
+            s.fm.P[trk][key] = val
+        elif dev == "smp":
+            s.smp.P[trk][key] = val
+        elif dev == "saw":
+            s.saw.P[key] = val
         else:
-            bar = euclid(random.randint(2, 5), 16, 0)
-            motif = [random.choice([-5, 0, 3, 7]) for _ in range(4)]
-        for i in range(NSTEP):
-            v = bar[i % 16]
-            if random.random() < 0.05:
-                v ^= 1
-            g[i] = (2 if random.random() < 0.12 else 1) if v else 0
-            n[i] = motif[i % len(motif)]
-        self.dirty = True
+            s.M[key] = val
 
-    def start(self):
-        with self.lock:
-            self.tick = 0
-            self.next_tick = float(self.pos)
-            self.q = [[] for _ in range(NT)]
-            self.pending = None
-            self.playing = True
+    def set_step(s, dev, trk, i, key, val):
+        d = s.fm if dev == "fm" else s.smp if dev == "smp" else s.saw
+        t = d.pat[d.cp] if dev == "saw" else d.pat[d.cp][trk]
+        t[key][i] = val
 
-    def stop(self):
-        with self.lock:
-            self.playing = False
-            self.q = [[] for _ in range(NT)]
-            self.cur = [-1] * NT
+    def set_plock(s, dev, trk, i, key, val):
+        d = s.fm if dev == "fm" else s.smp
+        t = d.pat[d.cp][trk]
+        if t["pl"][i] is None:
+            t["pl"][i] = {}
+        t["pl"][i][key] = val
 
-    def audition(self, t, nv=0):
-        with self.lock:
-            self.aud.append((t, nv))
+    def clear_plock(s, dev, trk, i):
+        d = s.fm if dev == "fm" else s.smp
+        d.pat[d.cp][trk]["pl"][i] = None
 
-    def base_midi(self, t):
-        return 36 + self.tonic + 12 * (int(round(self.sq[t]["oct"] * 6)) - 3)
-
-    def note_midi_name(self, t, deg):
-        return midi_name(self.base_midi(t) + scale_semi(deg, SCALES[self.scale][1]))
-
-    def sched(self, t, at, ev):
-        self.q[t].append((at, ev))
-
-    def fire(self, t, nv, vel, at, dur):
-        k = KIND[t]
-        sc = SCALES[self.scale][1]
-        if k == "fm":
-            deg = nv
-            sem0 = scale_semi(deg, sc)
-            froot = 440.0 * 2 ** ((self.base_midi(t) - 69) / 12.0)
-            f0 = max(20.0, min(froot * 2 ** (sem0 / 12.0), 2800.0))
-            rbase = 0.5 + self.P[t].get("ratio", 0.35) * 3.5
-            ratios = [1.0, rbase, rbase * 1.5, rbase * 2.0]
-            algo = int(self.P[t].get("algo", 0.2) * 7.99)
-            ev = ("note", f0, ratios, vel, algo)
-            if self.fx[t].get("hit_fx", 0) > 0.1 and random.random() < self.fx[t]["hit_fx"]:
-                self.P[t]["drop"] = min(1.0, self.P[t].get("drop", 0.2) + 0.25)
-        elif k == "samp":
-            semi = scale_semi(nv, sc) + (self.P[4].get("tune", 0.5) - 0.5) * 24
-            rate = 2 ** (semi / 12.0)
-            slot = int(self.P[4].get("slot", 0) * 7.99)
-            ev = ("play", rate, vel, slot)
+    def select_pattern(s, dev, p):
+        d = {"fm": s.fm, "smp": s.smp, "saw": s.saw}[dev]
+        if s.playing:
+            d.pend = p if p != d.cp else None
         else:
-            deg = nv
-            sem0 = scale_semi(deg, sc)
-            froot = 440.0 * 2 ** ((self.base_midi(t) - 69) / 12.0)
-            f0 = max(25.0, min(froot * 2 ** (sem0 / 12.0), 2500.0))
-            ev = ("note", f0, vel)
-        self.sched(t, at, ev)
+            d.cp, d.pend = p, None
 
-    def do_tick(self):
-        tk = self.tick
-        if tk > 0 and tk % NSTEP == 0:
-            if self.pending is not None:
-                self.cp = self.pending
-                self.pending = None
-            elif self.chain == 1:
-                for k in range(1, NPAT + 1):
-                    p = (self.cp + k) % NPAT
-                    if self.nonempty(p):
-                        self.cp = p
-                        break
-            elif self.chain == 2:
-                ch = [p for p in range(NPAT) if self.nonempty(p)]
-                if ch:
-                    self.cp = random.choice(ch)
-            self.dirty = True
+    def copy_pattern(s, dev, a, b):
+        d = {"fm": s.fm, "smp": s.smp, "saw": s.saw}[dev]
+        d.pat[b] = copy.deepcopy(d.pat[a])
 
-        M = self.M
-        ch = M["chaos"]
-        bpm = 70 + M["tempo"] * 230
-        base = SR * 60 / bpm / 4
-        sw = M["swing"] * 0.45
-        dur = base * (1 + (sw if tk % 2 == 0 else -sw))
-        at = int(self.next_tick)
-
-        for t in range(NT):
-            sq = self.sq[t]
-            L = max(1, int(round(sq["len"] * (NSTEP - 1))) + 1)
-            i = tk % L
-            self.cur[t] = i
-            g, n = self.pat[self.cp][t]
-            on = g[i]
-            if not on and ch and random.random() < ch * 0.07:
-                on = 1
-            elif on and ch and random.random() < ch * 0.04:
-                on = 0
-            if on and random.random() > sq["prob"]:
-                on = 0
-            if on:
-                self.fire(t, n[i], 1.0 if on == 2 else 0.7, at, dur)
-
-        self.tick += 1
-        self.next_tick += dur
-
-    def take(self, t, end):
-        q = self.q[t]
-        if not q:
-            return []
-        now = [e for e in q if e[0] < end]
-        if not now:
-            return []
-        self.q[t] = [e for e in q if e[0] >= end]
-        now.sort(key=lambda e: e[0])
-        return [(max(0, e[0] - self.pos), e[1]) for e in now]
-
-    def render(self, n):
-        t0 = time.perf_counter()
-        with self.lock:
-            end = self.pos + n
-            M = self.M
-            while self.aud:
-                t, nv = self.aud.pop(0)
-                bpm = 70 + M["tempo"] * 230
-                self.fire(t, nv, 1.0, self.pos, SR * 60 / bpm / 4)
-            if self.playing:
-                while self.next_tick < end:
-                    self.do_tick()
-
-            dL = np.zeros(n, F32)
-            dR = np.zeros(n, F32)
-            eb = np.zeros(n, F32)
-            rb = np.zeros(n, F32)
-
-            sag = 1.0 - (1.0 - self.power) * M.get("sag", 0.2) * 0.6
-
-            for t in range(NT):
-                if self.mute[t]:
-                    continue
-                evs = self.take(t, end)
-                if t < 4:
-                    x = self.voices[t].render(n, evs)
-                elif t == 4:
-                    x = self.samp.render(n, evs)
-                else:
-                    x = self.saw.render(n, evs)
-                if x is None:
-                    continue
-                f = self.fx[t]
-                if f["drive"] > 0.01:
-                    x = np.tanh(x * (1 + f["drive"] * 6)).astype(F32)
-                th = f["pan"] * math.pi / 2
-                vol = f["vol"] * 1.25 * sag
-                cl, cr = math.cos(th) * vol, math.sin(th) * vol
-                dL += x * F32(cl)
-                dR += x * F32(cr)
-                if f["echo"] > 0.01:
-                    eb += x * F32(f["vol"] * f["echo"])
-                if f["rev"] > 0.01:
-                    rb += x * F32(f["vol"] * f["rev"])
-
-            bpm = 70 + M["tempo"] * 230
-            dly = max(BLK + 4, int(SR * 60 / bpm * [0.25, 0.5, 0.75, 1.0, 1.5, 2.0][min(5, int(M["etime"] * 5.99))]))
-            eL = self.echo.process(eb, dly, M["efb"])
-            eR = self.echo.process(eb * 0.9, int(dly * 1.03), M["efb"] * 0.95)
-            rL = self.rev.process(rb, M["rsize"], M["rfb"])
-            rR = self.rev.process(rb * 0.85, M["rsize"] * 1.05, M["rfb"])
-
-            L = dL + eL + rL
-            R = dR + eR + rR
-            mid = (L + R) * 0.5
-            sd = (L - R) * 0.5 * M["width"] * 2
-            drv = 1.0 + M["drive"] * 4.5
-            L = np.tanh((mid + sd) * drv) * M["vol"] * 0.88
-            R = np.tanh((mid - sd) * drv) * M["vol"] * 0.88
-
-            idx = (self.rw + np.arange(n)) % len(self.ring)
-            self.ring[idx] = ((L + R) * 0.5).astype(F32)
-            self.rw = (self.rw + n) % len(self.ring)
-            self.pos = end
-
-            out = np.empty((n, 2), "<i2")
-            out[:, 0] = np.clip(L, -1, 1) * 32767
-            out[:, 1] = np.clip(R, -1, 1) * 32767
-
-        dt = time.perf_counter() - t0
-        ld = dt / (n / SR)
-        self.load = self.load * 0.88 + ld * 0.12
-        if self.load > 0.7:
-            self.power = max(0.55, self.power - 0.012)
+    def clear_pattern(s, dev, trk=None):
+        d = {"fm": s.fm, "smp": s.smp, "saw": s.saw}[dev]
+        if dev == "saw":
+            d.pat[d.cp] = new_trk("saw")
         else:
-            self.power = min(1.0, self.power + 0.004)
-        return out.tobytes()
+            d.pat[d.cp][trk] = new_trk(dev)
 
-    def resample(self, sec=3.0):
+    def set_mute(s, trk, v):
+        s.fm.mute[trk] = bool(v)
+
+    def start(s):
+        s.tick, s.next_tick = 0, float(s.pos)
+        for d in (s.fm, s.smp):
+            d.pend = None
+        s.playing = True
+
+    def stop(s):
+        s.playing = False
+        s.fm.cur = [-1] * 6
+        s.smp.cur = s.saw.cur = -1
+
+    def audition_fm(s, trk, note, vel=.9):
+        pe = dict(s.fm.P[trk])
+        s.fm.fire(trk, note, vel, pe, s.pos)
+        if s.fm.rec:
+            i = s.fm.cur[trk] if s.playing and s.fm.cur[trk] >= 0 else s.fm.rec_step
+            t = s.fm.pat[s.fm.cp][trk]
+            t["on"][i], t["note"][i] = 1, note
+            if not s.playing:
+                s.fm.rec_step = (s.fm.rec_step + 1) % 16
+
+    def audition_smp(s, part):
+        s.smp.fire(part, .9, dict(s.smp.P[part]), s.pos)
+
+    def audition_saw(s, note):
+        s.saw.q.append((s.pos, (36 + (min(3, int(s.saw.P["oct"] * 4)) - 1) * 12 + note, 0, 0, int(SR * .25))))
+
+    def set_slot(s, idx, name, buf):
+        a = np.asarray(buf, F32)
+        pk = float(np.max(np.abs(a))) if len(a) else 0
+        if len(a) >= 300 and pk > 1e-5:
+            s.smp.slots[idx % 100] = (name, (a / pk * .9).astype(F32))
+
+    def clear_slot(s, idx):
+        s.smp.slots[idx % 100] = None
+
+    def capture(s, sec=4.0):
         n = int(sec * SR)
-        with self.lock:
-            idx = (self.rw - n + np.arange(n)) % len(self.ring)
-            return self.ring[idx].copy()
+        return s.ring[(s.rw - n + np.arange(n)) % len(s.ring)].copy()
 
-    def dump(self):
-        with self.lock:
-            return dict(
-                v=2, M=self.M, fx=self.fx, sq=self.sq, P=self.P,
-                pat=self.pat, cp=self.cp, tonic=self.tonic, scale=self.scale,
-                mute=self.mute, chain=self.chain, folder=self.samp.folder,
-            )
+    # ---------- сохранение
+    def dump(s):
+        return copy.deepcopy(dict(
+            v=2, M=s.M,
+            fm=dict(P=s.fm.P, pat=s.fm.pat, cp=s.fm.cp, mute=s.fm.mute),
+            smp=dict(P=s.smp.P, pat=s.smp.pat, cp=s.smp.cp),
+            saw=dict(P=s.saw.P, pat=s.saw.pat, cp=s.saw.cp)))
 
-    def load_dump(self, d):
-        with self.lock:
-            def upd(dst, src):
-                if isinstance(dst, dict) and isinstance(src, dict):
-                    for k in dst:
-                        if k in src and isinstance(src[k], (int, float)):
-                            dst[k] = float(src[k])
-            upd(self.M, d.get("M", {}))
-            for t in range(NT):
-                if t < len(d.get("fx", [])):
-                    upd(self.fx[t], d["fx"][t])
-                if t < len(d.get("sq", [])):
-                    upd(self.sq[t], d["sq"][t])
-                if t < len(d.get("P", [])) and d["P"][t]:
-                    upd(self.P[t], d["P"][t])
-            pat = d.get("pat")
-            if pat and len(pat) == NPAT:
-                for p in range(NPAT):
-                    for t in range(NT):
-                        g, n = pat[p][t]
-                        if len(g) == NSTEP and len(n) == NSTEP:
-                            self.pat[p][t] = [list(map(int, g)), list(map(int, n))]
-            self.cp = int(d.get("cp", 0)) % NPAT
-            self.tonic = int(d.get("tonic", self.tonic)) % 12
-            self.scale = int(d.get("scale", self.scale)) % len(SCALES)
-            self.mute = list(d.get("mute", self.mute))[:NT]
-            self.chain = int(d.get("chain", 0))
-            self.samp.folder = int(d.get("folder", 0)) % 8
-            self.dirty = True
+    def snapshot(s):
+        return s.call(s.dump)
+
+    def _load(s, d):
+        def upd(dst, src):
+            if isinstance(dst, dict) and isinstance(src, dict):
+                for k in dst:
+                    if k in src and isinstance(src[k], (int, float)):
+                        dst[k] = src[k]
+
+        def ok(b, kind):
+            ref = new_trk(kind)
+            return isinstance(b, dict) and all(isinstance(b.get(k), list) and len(b[k]) == 16 for k in ref)
+        upd(s.M, d.get("M"))
+        f, m, w = d.get("fm", {}), d.get("smp", {}), d.get("saw", {})
+        for t in range(6):
+            upd(s.fm.P[t], (f.get("P") or [{}] * 6)[t])
+        for i in range(10):
+            upd(s.smp.P[i], (m.get("P") or [{}] * 10)[i])
+        upd(s.saw.P, w.get("P"))
+        try:
+            for p in range(8):
+                for t in range(6):
+                    if ok(f["pat"][p][t], "fm"):
+                        s.fm.pat[p][t] = f["pat"][p][t]
+                for t in range(10):
+                    if ok(m["pat"][p][t], "smp"):
+                        s.smp.pat[p][t] = m["pat"][p][t]
+                if ok(w["pat"][p], "saw"):
+                    s.saw.pat[p] = w["pat"][p]
+        except (KeyError, IndexError, TypeError):
+            pass
+        s.fm.cp = int(f.get("cp", 0)) % 8
+        s.smp.cp = int(m.get("cp", 0)) % 8
+        s.saw.cp = int(w.get("cp", 0)) % 8
+        s.fm.mute = list(f.get("mute", [False] * 6))[:6]
+
+    def load_state(s, d):
+        s.post(s._load, d)
+
+    # ---------- такт
+    def _tick(s):
+        tk, M = s.tick, s.M
+        bpm = 70 + M["bpm"] * 230
+        base = SR * 60 / bpm / 4
+        sw = M["swing"] * .34
+        dur = base * (1 + sw if tk % 2 == 0 else 1 - sw)
+        at = int(s.next_tick)
+        if tk % 16 == 0:
+            s.fm.bar()
+            s.smp.bar()
+            s.saw.bar()
+        s.fm.tick(tk, at, dur)
+        s.smp.tick(tk, at, dur)
+        s.saw.tick(tk, at, dur)
+        s.tick += 1
+        s.next_tick += dur
+
+    def _kenv(s, n, end):
+        ks = sorted(k for k in s.kicks if k < end)
+        s.kicks = [k for k in s.kicks if k >= end]
+        env = np.zeros(n, F32)
+        last, cur, pos = s.klast, 0, s.pos
+        tau = s.ktau * SR
+
+        def shape(t):
+            return np.minimum(1.0, 1.35 * (1 - np.exp(-t / (.003 * SR))) * np.exp(-t / tau)).astype(F32)
+        for k in ks:
+            o = max(0, k - pos)
+            if last is not None and o > cur:
+                env[cur:o] = shape(pos + cur - last + A64[:o - cur])
+            cur, last = o, max(k, pos)
+        if last is not None and cur < n:
+            env[cur:] = shape(pos + cur - last + A64[:n - cur])
+        s.klast = last
+        return env
+
+    def _g_ramp(s, key, val, n):
+        p = s._g.get(key, val)
+        s._g[key] = val
+        return ramp(p, val, n)
+
+    # ---------- рендер блока
+    def render(s, n=BLK):
+        try:
+            return s._render(n)
+        except Exception as ex:  # ни при каких условиях не роняем аудиопоток
+            s.err += 1
+            s.last_err = "render: " + repr(ex)
+            for d in (s.fm.mono, s.smp.mono, [s.saw.mono]):
+                for m in d:
+                    m.v, m.dy = None, []
+            s.pos += n
+            return bytes(n * 4)
+
+    def _render(s, n=BLK):
+        t0 = time.perf_counter()
+        s._drain()
+        M = s.M
+        end = s.pos + n
+        if s.playing:
+            while s.next_tick < end:
+                s._tick()
+        kenv = s._kenv(n, end)
+        eb = np.zeros(n, F32)
+        rb = np.zeros(n, F32)
+        fL, fR = s.fm.render(n, end, eb, rb)
+        mL, mR = s.smp.render(n, end, eb, rb)
+        sw = s.saw.render(n, end, kenv)
+        gf = s._g_ramp("fm", M["lvl_fm"], n)
+        gm = s._g_ramp("smp", M["lvl_smp"], n)
+        L = fL * gf + mL * gm
+        R = fR * gf + mR * gm
+        if sw is not None:
+            duck = 1 - M["duck"] * kenv
+            sm = sw * duck * s._g_ramp("saw", M["lvl_saw"], n)
+            L += sm
+            R += sm
+            fx = s.saw.P["fx"]
+            if fx > .01:
+                eb += sm * F32(fx)
+                rb += sm * F32(fx)
+        # эффекты, привязанные к кику
+        def bind(mode_v):
+            mode = int(mode_v * 2 + .5)
+            if mode == 1:
+                return 1 - M["duck"] * kenv
+            if mode == 2:
+                return (1 - M["duck"]) + M["duck"] * kenv
+            return None
+        gb = bind(M["brev"])
+        if gb is not None:
+            rb = rb * gb
+        gb = bind(M["bdly"])
+        if gb is not None:
+            eb = eb * gb
+        bpm = 70 + M["bpm"] * 230
+        d = max(BLK + 8, int(SR * 60 / bpm * DIVS[min(5, int(M["dtime"] * 6))]))
+        eL, eR = s.ech.process(eb, min(d, DLN - 1), M["dfb"])
+        rL, rR = s.rev.process(rb, M["rsize"])
+        L = L + eL * F32(M["dly"] * 1.3) + rL * F32(M["rev"] * 1.5)
+        R = R + eR * F32(M["dly"] * 1.3) + rR * F32(M["rev"] * 1.5)
+        # просадка питания
+        ld = float(np.sqrt(np.mean((L + R) ** 2))) * .5
+        depth = M["sag"] * (1 + 2 * (1 - M["pwr"]))
+        target = min(.8, depth * min(1.0, ld * 3.0 + .5 * float(kenv.mean())) * .55)
+        V0 = s.V
+        s.V = V0 + (1 - target - V0) * (.5 if (1 - target) < V0 else .06)
+        g = ramp(1 - .5 * (1 - V0), 1 - .5 * (1 - s.V), n)
+        s.pitch_mod = 1 - .025 * (1 - s.V)
+        s.cut_mod = 1 - .35 * (1 - s.V)
+        pre = (1 + M["drive"] * 6) * (.75 + .25 * M["pwr"])
+        L = np.tanh(L * g * F32(pre)) * F32(.9)
+        R = np.tanh(R * g * F32(pre)) * F32(.9)
+        idx = (s.rw + A32i[:n]) % len(s.ring)
+        s.ring[idx] = (L + R) * F32(.5)
+        s.rw = (s.rw + n) % len(s.ring)
+        s.pos = end
+        s.meter = s.meter * .8 + float(np.max(np.abs(L))) * .2
+        out = np.empty((n, 2), "<i2")
+        out[:, 0] = np.clip(L, -1, 1) * 32767
+        out[:, 1] = np.clip(R, -1, 1) * 32767
+        s.load = s.load * .9 + (time.perf_counter() - t0) / (n / SR) * .1
+        if s.load > .8:
+            s._slow += 1
+            s._fast = 0
+            if s._slow > 8 and s.eco < 2:
+                s.eco += 1
+                s._slow = 0
+        elif s.load < .45:
+            s._fast += 1
+            s._slow = 0
+            if s._fast > 400 and s.eco > 0:
+                s.eco -= 1
+                s._fast = 0
+        return out.tobytes()
